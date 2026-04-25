@@ -1,0 +1,23 @@
+## Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+## Virtual Environments
+.venv/
+
+## Node.js
+node_modules/
+
+## Build
+dist/
+
+## Environment
+.env
+
+## Backend Uploads
+backend/app/static_uploads/*
+!backend/app/static_uploads/.gitkeep
+
+## macOS
+.DS_Store

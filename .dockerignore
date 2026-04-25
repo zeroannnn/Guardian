@@ -1,0 +1,21 @@
+## Git
+.git
+
+## Environment
+.env
+.venv/
+
+## Python
+**/__pycache__
+**/*.pyc
+
+## Frontend
+frontend/node_modules
+frontend/dist
+
+## Backend uploads
+backend/app/static_uploads/*
+!backend/app/static_uploads/.gitkeep
+
+## macOS
+.DS_Store

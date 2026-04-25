@@ -1,0 +1,91 @@
+export const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000';
+
+export type Session = {
+  id: string;
+  status: string;
+  phone_photo_url?: string | null;
+  linked_umbrella_id?: string | null;
+};
+
+export type Umbrella = {
+  id: string;
+  session_id: string;
+  status: string;
+  protection_mode: 'basic' | 'enhanced' | string;
+  evidence_sources: string[];
+  zone?: string | null;
+  owner_photo_url?: string | null;
+  scene_crop_url?: string | null;
+  checkin_time: string;
+  removed_time?: string | null;
+  last_seen_time?: string | null;
+  features?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
+  recent_events?: PiEvent[];
+};
+
+export type PiEvent = {
+  id: string;
+  node_id: string;
+  event_type: string;
+  umbrella_id?: string | null;
+  session_id?: string | null;
+  zone?: string | null;
+  timestamp: string;
+  image_url?: string | null;
+  metadata?: Record<string, unknown> | null;
+};
+
+export type DashboardSummary = {
+  total_umbrellas: number;
+  protected_umbrellas: number;
+  visible_umbrellas: number;
+  removed_umbrellas: number;
+  missing_reports: number;
+  pi_events_today: number;
+  basic_mode_count: number;
+  enhanced_mode_count: number;
+};
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, options);
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(text || `Request failed: ${response.status}`);
+  }
+  return response.json() as Promise<T>;
+}
+
+export function assetUrl(url?: string | null): string | undefined {
+  if (!url) return undefined;
+  if (url.startsWith('http://') || url.startsWith('https://')) return url;
+  return `${API_BASE}${url}`;
+}
+
+export const api = {
+  createSession: () => request<Session>('/api/sessions', { method: 'POST' }),
+  uploadPhoto: (sessionId: string, file: File) => {
+    const data = new FormData();
+    data.append('file', file);
+    return request<{ session_id: string; phone_photo_url: string; status: string }>(`/api/sessions/${sessionId}/photo`, {
+      method: 'POST',
+      body: data,
+    });
+  },
+  registerUmbrella: (sessionId: string) =>
+    request<{ umbrella_id: string; protection_mode: string; message: string }>(`/api/sessions/${sessionId}/register`, {
+      method: 'POST',
+    }),
+  getUmbrella: (umbrellaId: string) => request<Umbrella>(`/api/umbrellas/${umbrellaId}`),
+  reportMissing: (umbrellaId: string) =>
+    request(`/api/umbrellas/${umbrellaId}/report-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note: 'Reported from owner status page' }),
+    }),
+  closeUmbrella: (umbrellaId: string) => request<Umbrella>(`/api/umbrellas/${umbrellaId}/close`, { method: 'POST' }),
+  dashboardSummary: () => request<DashboardSummary>('/api/dashboard/summary'),
+  dashboardEvents: () => request<PiEvent[]>('/api/dashboard/events'),
+  dashboardUmbrellas: () => request<Umbrella[]>('/api/dashboard/umbrellas'),
+};
+
