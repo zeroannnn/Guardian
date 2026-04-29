@@ -1,0 +1,17 @@
+{
+  "id": "<your-kaggle-username>/guardianrack-yolo-umbrella-baseline",
+  "title": "GuardianRack YOLO Umbrella Baseline",
+  "code_file": "train.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "enable_internet": true,
+  "dataset_sources": [
+    "<your-kaggle-username>/guardianrack-vision-datasets",
+    "<your-kaggle-username>/guardianrack-yolo-weights"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

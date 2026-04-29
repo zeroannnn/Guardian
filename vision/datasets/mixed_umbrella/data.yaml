@@ -1,0 +1,5 @@
+path: ..
+train: mixed_umbrella/train.txt
+val: mixed_umbrella/val.txt
+names:
+  0: umbrella

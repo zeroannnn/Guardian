@@ -14,10 +14,20 @@ dist/
 
 ## Environment
 .env
+.kaggle_runtime/
+vision/kaggle/kernel-metadata.json
 
 ## Backend Uploads
 backend/app/static_uploads/*
 !backend/app/static_uploads/.gitkeep
+
+## Vision Generated Files
+yolov*.pt
+vision/runs/
+vision/artifacts/
+vision/kaggle_upload/
+vision/datasets/**/images/
+vision/datasets/**/labels/
 
 ## macOS
 .DS_Store
