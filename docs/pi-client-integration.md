@@ -1,0 +1,366 @@
+# Pi Client 與 AWS IoT Core 整合
+
+這份文件說明 GuardianRack 的 Pi client 如何與 AWS IoT Core 整合，並作為後續實作與部署的設計依據。
+
+## 總覽
+
+GuardianRack 的 Raspberry Pi 節點會送出影像與事件資料，例如雨傘放置、移除、離場與心跳訊號。這份文件重點說明：
+
+- **MQTT topic** 的命名方式與訊息格式
+- 使用 **X.509 憑證** 與 **mTLS** 的認證流程
+- **離線緩衝** 與 **QoS** 的可靠性設計
+- 本機開發方式與正式環境部署方式
+
+---
+
+## 系統架構
+
+```text
+Raspberry Pi 節點（edge）
+    |
+    | MQTT over TLS
+    |（憑證式驗證）
+    |
+    v
+AWS IoT Core
+    |
+    +--- IoT Rules Engine
+    |    （訊息過濾與路由）
+    |
+    +--- Lambda Function
+    |    （業務邏輯處理）
+    |
+    v
+後端服務
+    |
+    +--- DynamoDB（事件與裝置狀態）
+    +--- S3（圖片）
+    +--- CloudWatch（log 與 metric）
+```
+
+### Meesage stream
+
+#### 情境 1：雨傘被放入
+
+```text
+1. Pi 相機偵測到雨傘
+2. Pi 將事件發布到 topic：guardianrack/pi/{node_id}/events
+   payload 內含 event_type、umbrella_id、image 等欄位
+3. AWS IoT Core 收到訊息，並透過 mTLS 驗證
+4. IoT Rules Engine 觸發規則：
+   SELECT * FROM 'guardianrack/pi/+/events'
+   WHERE event_type = 'object_added'
+5. 規則呼叫 Lambda，或轉送到 DynamoDB / SQS
+6. Lambda 處理：
+   - 驗證事件格式與 umbrella_id
+   - 上傳圖片到 S3
+   - 更新 DynamoDB 內的雨傘狀態
+   - 視需要回傳狀態給 Pi
+7. CloudWatch 記錄 log 與 metric
+```
+
+#### 情境 2：網路中斷
+
+```text
+1. Pi 以 QoS 1 發布事件
+2. 在收到 acknowledgement 前發生斷線
+3. Pi 端先暫存訊息，等待重新連線
+4. 透過指數退避重試送出
+5. 網路恢復後，訊息送達 AWS IoT Core
+6. Lambda 正常處理，避免事件遺失
+```
+
+---
+
+## MQTT Topic 結構
+
+### Topic 命名規則
+
+```text
+guardianrack/pi/{node_id}/{resource}/{action}
+```
+
+### 使用中的 Topic
+
+#### 裝置 → 雲端（Pi 發布）
+
+| Topic | Payload | QoS | 頻率 |
+|-------|---------|-----|------|
+| `guardianrack/pi/{node_id}/events` | 事件 JSON | 1 | 事件發生時 |
+| `guardianrack/pi/{node_id}/heartbeat` | `{ timestamp, status }` | 0 | 每 60 秒 |
+| `guardianrack/pi/{node_id}/diagnostic` | CPU、記憶體、連線資訊 | 0 | 每 5 分鐘 |
+
+#### 雲端 → 裝置（後端發布，Pi 訂閱）
+
+| Topic | Payload | QoS | 用途 |
+|-------|---------|-----|------|
+| `guardianrack/control/{node_id}/config` | 設定 JSON | 1 | 遠端更新設定 |
+| `guardianrack/control/{node_id}/restart` | `{ force: true }` | 1 | 重新啟動裝置 |
+| `guardianrack/pi/{node_id}/ack` | `{ event_id, status, message }` | 1 | 回傳事件處理結果 |
+
+### 事件 payload 範例：object_added
+
+```json
+{
+  "event_id": "uuid-string-for-idempotency",
+  "node_id": "ground_guardian",
+  "event_type": "object_added",
+  "timestamp": "2026-04-30T12:34:56Z",
+  "umbrella_id": "umbrella-123",
+  "session_id": "session-456",
+  "zone": "B",
+  "image": {
+    "filename": "event_2026-04-30_12-34-56.jpg",
+    "size_bytes": 65536,
+    "base64_chunk": "iVBORw0KGgoAAAANSUhEUgAAA...",
+    "chunk_index": 0,
+    "total_chunks": 1
+  },
+  "metadata": {
+    "confidence": 0.95,
+    "object_color": "black",
+    "detection_model": "yolov8"
+  }
+}
+```
+
+#### 備註
+
+- `event_id` 由 Pi 端產生 UUID，用來支援冪等處理
+- 若圖片過大，超過 MQTT payload 限制，切 chunk 或改用 S3 pre-signed URL
+- `metadata` 可放模型信心分數、顏色、偵測模型版本等擴充資訊
+
+---
+
+## 驗證與安全
+
+### 1. 憑證式驗證（mTLS）
+
+每台 Pi 會有以下憑證資料：
+
+- **Device Certificate**：由 AWS CA 或企業 CA 簽發
+- **Device Private Key**：只保留在裝置端，不能外傳
+- **CA Root Certificate**：AWS IoT CA
+
+### 佈署流程
+
+```text
+1. 裝置註冊（一次性）
+   a. Pi 產生 CSR（Certificate Signing Request）
+   b. 由後端或管理者提交到 AWS IoT Device Provisioning
+   c. AWS IoT 發出 certificate 與 private key
+   d. Pi 以加密方式儲存憑證
+
+2. 連線流程（每次啟動）
+   Pi 使用以下資訊連到 AWS IoT Core：
+   - certificate
+   - private key
+   - CA root certificate
+   - TLS handshake 進行雙向驗證
+```
+
+### 2. IoT Policy 最小權限
+
+以下為 AWS IoT policy 的範例，原則是只允許裝置操作自己的 topic：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["iot:Connect"],
+      "Resource": [
+        "arn:aws:iot:us-east-1:123456789:client/${iot:Connection.Thing.ThingName}"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["iot:Publish"],
+      "Resource": [
+        "arn:aws:iot:us-east-1:123456789:topicfilter/guardianrack/pi/${iot:Connection.Thing.ThingName}/*"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["iot:Subscribe"],
+      "Resource": [
+        "arn:aws:iot:us-east-1:123456789:topicfilter/guardianrack/control/${iot:Connection.Thing.ThingName}/*"
+      ]
+    }
+  ]
+}
+```
+
+### 3. 傳輸加密
+
+- 使用 **TLS 1.2** 或 **TLS 1.3**
+- 使用 **mutual authentication**
+- 不允許 plaintext MQTT
+
+### 4. Secrets 管理
+
+開發環境先用環境變數：
+
+```bash
+export AWS_IOT_ENDPOINT="xxxxx.iot.us-east-1.amazonaws.com"
+export AWS_IOT_CERT_PATH="/path/to/device.cert.pem"
+export AWS_IOT_KEY_PATH="/path/to/device.key.pem"
+export AWS_IOT_CA_PATH="/path/to/AmazonRootCA1.pem"
+export AWS_IOT_THING_NAME="ground_guardian"
+```
+
+正式環境使用 **AWS Secrets Manager** 或受保護的裝置檔案系統來保存憑證。
+
+---
+
+## 可靠性與 QoS
+
+### MQTT QoS 等級
+
+| QoS | 保證 | 適用情境 | 成本 |
+|-----|------|---------|------|
+| 0 | 至多一次 | 心跳、非關鍵診斷資料 | 最低 |
+| 1 | 至少一次 | 事件資料，可能重送 | 中等 |
+| 2 | 恰好一次 | 極關鍵事件 | 最高 |
+
+### GuardianRack 設定
+
+- `object_added`、`object_removed`、`umbrella_exit`：使用 **QoS 1**
+- `heartbeat`：使用 **QoS 0**
+- 控制訊息：使用 **QoS 1**
+
+### Pi 端離線緩衝
+
+當連線中斷時，Pi 可透過 `paho-mqtt` 暫存待送訊息：
+
+```python
+client = mqtt.Client(...)
+
+# 離線時先保留待送訊息
+client.publish(topic, payload, qos=1)
+
+# 連線恢復後，SDK 會協助重送
+```
+
+### 重試策略
+
+使用：
+
+- 指數退避：1 秒、2 秒、4 秒、8 秒、16 秒、32 秒
+- 每則訊息最多重試 60 秒
+- keep-alive 設定為 60 秒
+
+---
+
+## 實作指引
+
+### 1. 本機開發（不連 AWS）
+
+如果還在本機開發，可以先用模擬 broker 測試流程：
+
+**選項 A：直接連 AWS IoT Core 測試環境**
+
+- 先建立一台測試用 Pi 或本機環境
+- 適合驗證 topic、payload 與權限設定
+
+**選項 B：使用 Mosquitto 作為本機 MQTT broker**
+
+```bash
+# macOS
+brew install mosquitto
+
+# 啟動 broker
+mosquitto -p 1883
+```
+
+### 2. 正式環境部署
+
+#### 前置條件
+
+- AWS 帳號已啟用 IoT Core
+- Raspberry Pi 可連上 AWS IoT endpoint
+- 裝置已完成憑證配置
+
+#### 部署步驟
+
+**A. 建立 IoT Thing**
+
+```bash
+aws iot create-thing --thing-name ground_guardian
+aws iot create-thing --thing-name exit_guardian
+```
+
+**B. 建立憑證**
+
+```bash
+aws iot create-keys-and-certificate \
+  --set-as-active \
+  --certificate-pem-outfile cert.pem \
+  --private-key-outfile private.key \
+  --public-key-outfile public.key
+
+aws iot attach-thing-principal \
+  --thing-name ground_guardian \
+  --principal <certificate-arn>
+```
+
+**C. 套用 IoT Policy**
+
+```bash
+aws iot attach-principal-policy \
+  --policy-name GuardianRackPiPolicy \
+  --principal <certificate-arn>
+```
+
+**D. 部署到 Pi**
+
+```bash
+scp cert.pem root@pi:/etc/guardianrack/cert.pem
+scp private.key root@pi:/etc/guardianrack/private.key
+scp AmazonRootCA1.pem root@pi:/etc/guardianrack/ca.pem
+```
+
+**E. 執行 Pi client**
+
+```bash
+python simulate_event.py \
+  --node ground_guardian \
+  --event object_added \
+  --umbrella-id umbrella-123 \
+  --zone B
+```
+
+---
+
+## AWS IoT Rules Engine 與後端整合
+
+建立一條規則，將 MQTT 訊息轉送到 Lambda：
+
+```text
+SQL:
+SELECT * FROM 'guardianrack/pi/+/events'
+
+Action:
+- 觸發 Lambda：ProcessPiEvent
+```
+
+---
+
+## 監控與除錯
+
+### CloudWatch Logs
+
+啟用 AWS IoT logging：
+
+```bash
+aws iot set-v2-logging-options \
+  --role-arn arn:aws:iam::ACCOUNT:role/service-role/AWS_IoT_Logging \
+  --default-log-level INFO
+```
+
+### 監控指標
+
+- `AWS/IoT.Connect.Success`：連線成功次數
+- `AWS/IoT.Publish.Success`：發布成功次數
+- `AWS/IoT.Subscribe.Success`：訂閱成功次數
