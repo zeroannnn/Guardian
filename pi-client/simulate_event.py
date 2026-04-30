@@ -71,6 +71,23 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def validate_connection_args(args: argparse.Namespace) -> None:
+    broker = args.broker.strip().lower()
+    is_local_dev = broker in {"localhost", "127.0.0.1", "::1"}
+    is_aws_iot_core = ".iot." in broker or "-ats.iot." in broker
+
+    if is_local_dev or not is_aws_iot_core:
+        return
+
+    missing = [name for name in ("cert", "key", "ca") if not getattr(args, name)]
+    if missing:
+        missing_flags = ", ".join(f"--{name}" for name in missing)
+        raise SystemExit(
+            "AWS IoT Core connections require mTLS credentials. "
+            f"Missing required arguments: {missing_flags}"
+        )
+
+
 def build_form(args: argparse.Namespace) -> dict[str, str]:
     form = {
         "node_id": args.node,
@@ -183,6 +200,7 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
 
 def main() -> None:
     args = parse_args()
+    validate_connection_args(args)
     image_path = None
     if args.image:
         image_path = Path(args.image)
