@@ -260,6 +260,8 @@ client.publish(topic, payload, qos=1)
 # 連線恢復後，SDK 會協助重送
 ```
 
+目前 `simulate_event.py` 預設仍是送出單筆事件後結束，方便 demo 與腳本化測試；若要驗證 `ack`、`config`、`restart` 等裝置下行訊息，可加上 `--stay-connected`，讓 client 在 publish 後持續保持 MQTT 連線，直到使用者手動中斷。
+
 ### 重試策略
 
 使用：

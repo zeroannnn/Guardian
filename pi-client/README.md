@@ -30,6 +30,7 @@ MQTT 是一種輕量級的訊息傳遞協定，適合裝置端、感測器、edg
 - 送出 `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
 - 可選擇帶圖片，圖片會在 MQTT payload 裡轉成 base64。
 - 連線成功後會先訂閱 `ack` 與 `control` topics，並印出收到的訊息。
+- 可用 `--stay-connected` 在 publish 後維持連線，方便驗證 `ack / control` 訊息。
 - 印出送出的 topic 與 JSON payload，方便 demo 和 debug。
 
 ## 怎麼跑
@@ -62,7 +63,8 @@ python simulate_event.py \
   --broker localhost \
   --port 1883 \
   --node ground_guardian \
-  --event heartbeat
+  --event heartbeat \
+  --stay-connected
 ```
 
 ### 3. AWS IoT Core 測試
@@ -148,6 +150,7 @@ python simulate_event.py \
 - `--topic-prefix`：預設 `guardianrack/pi`
 - `--qos`：建議事件用 `1`
 - `--metadata`：JSON object 字串，例如 `'{"confidence": 0.91}'`
+- `--stay-connected`：publish 完仍保持 MQTT 連線，直到你按 `Ctrl+C`
 
 目前會自動訂閱：
 

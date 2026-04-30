@@ -5,6 +5,7 @@ import base64
 import os
 import json
 import ssl
+import time
 from pathlib import Path
 from typing import Any
 from datetime import datetime, timezone
@@ -67,6 +68,11 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=60,
         help="MQTT keepalive interval in seconds.",
+    )
+    parser.add_argument(
+        "--stay-connected",
+        action="store_true",
+        help="Keep the MQTT session open after publishing so the client can receive ack/control messages.",
     )
     return parser.parse_args()
 
@@ -264,8 +270,14 @@ def main() -> None:
             raise SystemExit("MQTT publish did not complete")
 
         print("Event published successfully")
+        if args.stay_connected:
+            print("Staying connected. Press Ctrl+C to exit.")
+            while True:
+                time.sleep(1)
     except (OSError, ValueError, RuntimeError) as exc:
         raise SystemExit(f"MQTT request failed: {exc}") from exc
+    except KeyboardInterrupt:
+        print("Disconnecting from MQTT broker")
     finally:
         client.loop_stop()
         client.disconnect()
