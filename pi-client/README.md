@@ -152,6 +152,8 @@ python simulate_event.py \
 - `--topic-prefix`：預設 `guardianrack/pi`
 - `--qos`：建議事件用 `1`
 - `--metadata`：JSON object 字串，例如 `'{"confidence": 0.91}'`
+- `--config`：本地 Pi 設定檔路徑，JSON 格式
+- `--heartbeat-interval`：裝置設定中的 heartbeat interval 秒數
 - `--stay-connected`：publish 完仍保持 MQTT 連線，直到你按 `Ctrl+C`
 
 目前會自動訂閱：
@@ -159,6 +161,50 @@ python simulate_event.py \
 - `guardianrack/pi/{node_id}/ack`
 - `guardianrack/control/{node_id}/config`
 - `guardianrack/control/{node_id}/restart`
+
+## 本地設定檔
+
+如果你不想每次都手打一長串 CLI 參數，可以建立本地設定檔，再用 `--config` 載入。
+
+範例檔案：
+
+- `pi-client/config.example.json`: 通用模板
+- `pi-client/config.local.example.json`: 本機 Mosquitto 測試用
+- `pi-client/config.aws.example.json`: AWS IoT Core 測試用
+
+通用模板內容：
+
+```json
+{
+  "node_id": "ground_guardian",
+  "zone": "B",
+  "broker": "your-broker-host",
+  "port": 8883,
+  "client_id": "ground_guardian",
+  "keepalive": 60,
+  "default_qos": 1,
+  "heartbeat_interval": 60,
+  "topic_prefix": "guardianrack/pi",
+  "cert_path": "/absolute/path/to/device.pem.crt",
+  "key_path": "/absolute/path/to/private.pem.key",
+  "ca_path": "/absolute/path/to/AmazonRootCA1.pem"
+}
+```
+
+使用方式：
+
+```bash
+python simulate_event.py \
+  --config pi-client/config.example.json \
+  --event heartbeat \
+  --stay-connected
+```
+
+規則是：
+
+- 先讀 `--config` 的 JSON 內容當作預設值
+- CLI 參數會覆蓋 config 內的同名欄位
+- `--event` 仍然必填，因為它代表這次要送出的事件種類
 
 ## AWS IoT Core 驗證流程
 
@@ -250,6 +296,9 @@ Payload:
 ## 重要檔案
 
 - `simulate_event.py`: Pi event simulator。
+- `config.example.json`: Pi 本地設定檔通用模板。
+- `config.local.example.json`: 本機 Mosquitto 測試設定範例。
+- `config.aws.example.json`: AWS IoT Core 設定範例。
 - `requirements.txt`: 目前包含 `paho-mqtt`。
 - `sample_images/README.md`: 說明 demo image 應該放哪裡。
 

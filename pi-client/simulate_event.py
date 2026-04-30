@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import argparse
 import base64
-import os
 import json
+import os
 import ssl
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from datetime import datetime, timezone
-import uuid
 
 import paho.mqtt.client as mqtt
 
@@ -17,30 +17,65 @@ import paho.mqtt.client as mqtt
 MAX_IMAGE_BYTES = 64 * 1024
 
 
+def load_config_file(config_path: str | None) -> dict[str, Any]:
+    if not config_path:
+        return {}
+
+    path = Path(config_path).expanduser()
+    if not path.exists():
+        raise SystemExit(f"Config file not found: {path}")
+
+    try:
+        parsed: Any = json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Config file must be valid JSON: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise SystemExit("Config file must contain a JSON object")
+
+    return parsed
+
+
+def config_value(config: dict[str, Any], key: str, fallback: Any = None) -> Any:
+    value = config.get(key, fallback)
+    return fallback if value is None else value
+
+
 def parse_args() -> argparse.Namespace:
+    bootstrap = argparse.ArgumentParser(add_help=False)
+    bootstrap.add_argument("--config", help="Path to a local Pi config JSON file")
+    bootstrap_args, _ = bootstrap.parse_known_args()
+    config = load_config_file(bootstrap_args.config)
+
     parser = argparse.ArgumentParser(description="Simulate GuardianRack Raspberry Pi camera events over MQTT.")
+    parser.add_argument("--config", default=bootstrap_args.config, help="Path to a local Pi config JSON file")
     parser.add_argument(
         "--broker",
-        default=os.getenv("AWS_IOT_ENDPOINT", "localhost"),
+        default=config_value(config, "broker", os.getenv("AWS_IOT_ENDPOINT", "localhost")),
         help="MQTT broker host, for example xxxxxxxx-ats.iot.ap-northeast-1.amazonaws.com",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.getenv("MQTT_PORT", "8883")),
+        default=int(config_value(config, "port", os.getenv("MQTT_PORT", "8883"))),
         help="MQTT broker port. Use 8883 for TLS and 1883 for local dev broker.",
     )
     parser.add_argument(
         "--client-id",
-        default=os.getenv("AWS_IOT_THING_NAME", "guardianrack-simulator"),
+        default=config_value(config, "client_id", os.getenv("AWS_IOT_THING_NAME", "guardianrack-simulator")),
         help="MQTT client id. Should match the device identity in AWS IoT Core.",
     )
     parser.add_argument(
         "--topic-prefix",
-        default="guardianrack/pi",
+        default=config_value(config, "topic_prefix", "guardianrack/pi"),
         help="MQTT topic prefix. Default: guardianrack/pi",
     )
-    parser.add_argument("--node", required=True, help="Node id, e.g. ground_guardian or exit_guardian")
+    parser.add_argument(
+        "--node",
+        default=config.get("node_id"),
+        required="node_id" not in config,
+        help="Node id, e.g. ground_guardian or exit_guardian",
+    )
     parser.add_argument(
         "--event",
         required=True,
@@ -49,25 +84,43 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--umbrella-id", help="Known umbrella id")
     parser.add_argument("--session-id", help="Known session id")
-    parser.add_argument("--zone", help="Zone label, e.g. A, B, C")
+    parser.add_argument("--zone", default=config.get("zone"), help="Zone label, e.g. A, B, C")
     parser.add_argument("--timestamp", help="ISO timestamp. Defaults to backend receive time.")
     parser.add_argument("--metadata", help="JSON object string with extra event metadata")
     parser.add_argument("--image", help="Path to image file to upload")
-    parser.add_argument("--cert", default=os.getenv("AWS_IOT_CERT_PATH"), help="Device certificate PEM path")
-    parser.add_argument("--key", default=os.getenv("AWS_IOT_KEY_PATH"), help="Device private key PEM path")
-    parser.add_argument("--ca", default=os.getenv("AWS_IOT_CA_PATH"), help="CA root certificate PEM path")
+    parser.add_argument(
+        "--cert",
+        default=config_value(config, "cert_path", os.getenv("AWS_IOT_CERT_PATH")),
+        help="Device certificate PEM path",
+    )
+    parser.add_argument(
+        "--key",
+        default=config_value(config, "key_path", os.getenv("AWS_IOT_KEY_PATH")),
+        help="Device private key PEM path",
+    )
+    parser.add_argument(
+        "--ca",
+        default=config_value(config, "ca_path", os.getenv("AWS_IOT_CA_PATH")),
+        help="CA root certificate PEM path",
+    )
     parser.add_argument(
         "--qos",
         type=int,
         choices=[0, 1],
-        default=1,
+        default=int(config_value(config, "default_qos", 1)),
         help="MQTT QoS level. Events should usually use QoS 1.",
     )
     parser.add_argument(
         "--keepalive",
         type=int,
-        default=60,
+        default=int(config_value(config, "keepalive", 60)),
         help="MQTT keepalive interval in seconds.",
+    )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=int,
+        default=int(config_value(config, "heartbeat_interval", 60)),
+        help="Heartbeat interval in seconds for device config tracking.",
     )
     parser.add_argument(
         "--stay-connected",
@@ -104,31 +157,6 @@ def build_topics(args: argparse.Namespace) -> dict[str, str]:
         "config": f"{control_prefix}/{node_id}/config",
         "restart": f"{control_prefix}/{node_id}/restart",
     }
-
-
-def build_form(args: argparse.Namespace) -> dict[str, str]:
-    form = {
-        "node_id": args.node,
-        "event_type": args.event,
-    }
-    optional = {
-        "umbrella_id": args.umbrella_id,
-        "session_id": args.session_id,
-        "zone": args.zone,
-        "timestamp": args.timestamp,
-        "metadata": args.metadata,
-    }
-    for key, value in optional.items():
-        if value:
-            form[key] = value
-    if args.metadata:
-        try:
-            parsed: Any = json.loads(args.metadata)
-        except json.JSONDecodeError as exc:
-            raise SystemExit(f"--metadata must be valid JSON: {exc}") from exc
-        if not isinstance(parsed, dict):
-            raise SystemExit("--metadata must be a JSON object")
-    return form
 
 
 def parse_metadata(args: argparse.Namespace) -> dict[str, Any] | None:
@@ -192,7 +220,6 @@ def handle_config_message(state: dict[str, Any], payload: dict[str, Any]) -> Non
     print(json.dumps(state["config"], indent=2, ensure_ascii=False))
 
 
-
 def handle_restart_message(state: dict[str, Any], payload: dict[str, Any]) -> None:
     state["restart_count"] += 1
     print(
@@ -202,7 +229,6 @@ def handle_restart_message(state: dict[str, Any], payload: dict[str, Any]) -> No
     print("Restart simulation complete. MQTT client remains connected for testing.")
 
 
-
 def create_client(args: argparse.Namespace) -> mqtt.Client:
     client = mqtt.Client(client_id=args.client_id, protocol=mqtt.MQTTv311)
     client.reconnect_delay_set(min_delay=1, max_delay=32)
@@ -210,9 +236,17 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
     state: dict[str, Any] = {
         "config": {
             "node_id": args.node,
+            "zone": args.zone,
             "broker": args.broker,
+            "port": args.port,
+            "client_id": args.client_id,
             "keepalive": args.keepalive,
-            "qos": args.qos,
+            "default_qos": args.qos,
+            "heartbeat_interval": args.heartbeat_interval,
+            "topic_prefix": args.topic_prefix,
+            "cert_path": args.cert,
+            "key_path": args.key,
+            "ca_path": args.ca,
         },
         "restart_count": 0,
     }

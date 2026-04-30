@@ -26,3 +26,8 @@ backend/app/static_uploads/*
 *.crt
 *.key
 *.pem
+
+## pi config
+pi-client/config*.json
+!pi-client/*.example.json
+
