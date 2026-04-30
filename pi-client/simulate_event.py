@@ -88,6 +88,18 @@ def validate_connection_args(args: argparse.Namespace) -> None:
         )
 
 
+def build_topics(args: argparse.Namespace) -> dict[str, str]:
+    pi_prefix = args.topic_prefix.rstrip("/")
+    control_prefix = f"{pi_prefix[:-3]}/control" if pi_prefix.endswith("/pi") else "guardianrack/control"
+    node_id = args.node
+    return {
+        "event": f"{pi_prefix}/{node_id}/events",
+        "ack": f"{pi_prefix}/{node_id}/ack",
+        "config": f"{control_prefix}/{node_id}/config",
+        "restart": f"{control_prefix}/{node_id}/restart",
+    }
+
+
 def build_form(args: argparse.Namespace) -> dict[str, str]:
     form = {
         "node_id": args.node,
@@ -171,10 +183,13 @@ def build_payload(args: argparse.Namespace, image_path: Path | None) -> dict[str
 def create_client(args: argparse.Namespace) -> mqtt.Client:
     client = mqtt.Client(client_id=args.client_id, protocol=mqtt.MQTTv311)
     client.reconnect_delay_set(min_delay=1, max_delay=32)
+    topics = build_topics(args)
 
     def on_connect(client: mqtt.Client, userdata: object, flags: dict[str, Any], rc: int) -> None:
         if rc == 0:
             print(f"Connected to MQTT broker: {args.broker}:{args.port}")
+            for topic in (topics["ack"], topics["config"], topics["restart"]):
+                client.subscribe(topic, qos=1)
         else:
             raise SystemExit(f"MQTT connection failed with code {rc}")
 
@@ -182,8 +197,29 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
         if rc != 0:
             print(f"Unexpected MQTT disconnect: {rc}")
 
+    def on_subscribe(
+        client: mqtt.Client,
+        userdata: object,
+        mid: int,
+        granted_qos: tuple[int, ...],
+        properties: object | None = None,
+    ) -> None:
+        print(f"Subscribed successfully: mid={mid}, granted_qos={list(granted_qos)}")
+
+    def on_message(client: mqtt.Client, userdata: object, message: mqtt.MQTTMessage) -> None:
+        payload_text = message.payload.decode("utf-8", errors="replace")
+        print(f"RECEIVE {message.topic}")
+        try:
+            parsed = json.loads(payload_text)
+        except json.JSONDecodeError:
+            print(payload_text)
+        else:
+            print(json.dumps(parsed, indent=2, ensure_ascii=False))
+
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
+    client.on_subscribe = on_subscribe
+    client.on_message = on_message
 
     if args.cert and args.key and args.ca:
         client.tls_set(
@@ -201,6 +237,7 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
 def main() -> None:
     args = parse_args()
     validate_connection_args(args)
+    topics = build_topics(args)
     image_path = None
     if args.image:
         image_path = Path(args.image)
@@ -208,18 +245,17 @@ def main() -> None:
             raise SystemExit(f"Image not found: {image_path}")
 
     payload = build_payload(args, image_path)
-    topic = f"{args.topic_prefix.rstrip('/')}/{args.node}/events"
     client = create_client(args)
 
     try:
         client.connect(args.broker, args.port, keepalive=args.keepalive)
         client.loop_start()
 
-        info = client.publish(topic, json.dumps(payload), qos=args.qos)
+        info = client.publish(topics["event"], json.dumps(payload), qos=args.qos)
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             raise SystemExit(f"MQTT publish failed with code {info.rc}")
 
-        print(f"PUBLISH {topic}")
+        print(f"PUBLISH {topics['event']}")
         print(f"MQTT qos={args.qos}")
         print(json.dumps(payload, indent=2, ensure_ascii=False))
 

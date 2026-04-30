@@ -29,6 +29,7 @@ MQTT 是一種輕量級的訊息傳遞協定，適合裝置端、感測器、edg
 - 模擬 Exit Guardian Pi node。
 - 送出 `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
 - 可選擇帶圖片，圖片會在 MQTT payload 裡轉成 base64。
+- 連線成功後會先訂閱 `ack` 與 `control` topics，並印出收到的訊息。
 - 印出送出的 topic 與 JSON payload，方便 demo 和 debug。
 
 ## 怎麼跑
@@ -147,6 +148,12 @@ python simulate_event.py \
 - `--topic-prefix`：預設 `guardianrack/pi`
 - `--qos`：建議事件用 `1`
 - `--metadata`：JSON object 字串，例如 `'{"confidence": 0.91}'`
+
+目前會自動訂閱：
+
+- `guardianrack/pi/{node_id}/ack`
+- `guardianrack/control/{node_id}/config`
+- `guardianrack/control/{node_id}/restart`
 
 ## 重要檔案
 

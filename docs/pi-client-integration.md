@@ -104,6 +104,8 @@ guardianrack/pi/{node_id}/ack
 | `guardianrack/control/{node_id}/restart` | `{ force: true }` | 1 | 重新啟動裝置 |
 | `guardianrack/pi/{node_id}/ack` | `{ event_id, status, message }` | 1 | 回傳事件處理結果 |
 
+目前 `simulate_event.py` 在成功連線後會自動訂閱以上三個 topic，並把收到的訊息印到 stdout，方便驗證裝置是否有成功接到雲端回覆或控制命令。
+
 ### 事件 payload 範例：object_added
 
 ```json
