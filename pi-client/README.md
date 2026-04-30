@@ -30,6 +30,8 @@ MQTT 是一種輕量級的訊息傳遞協定，適合裝置端、感測器、edg
 - 送出 `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
 - 可選擇帶圖片，圖片會在 MQTT payload 裡轉成 base64。
 - 連線成功後會先訂閱 `ack` 與 `control` topics，並印出收到的訊息。
+- 收到 `config` 時會更新本地 in-memory 設定並印出最新狀態。
+- 收到 `restart` 時會執行安全的模擬重啟流程，方便測試裝置控制面。
 - 可用 `--stay-connected` 在 publish 後維持連線，方便驗證 `ack / control` 訊息。
 - 印出送出的 topic 與 JSON payload，方便 demo 和 debug。
 
@@ -238,6 +240,12 @@ Payload:
 - AWS IoT Core mTLS 連線成功
 - Pi event publish 成功
 - AWS -> Pi 下行 `ack / control` 路徑成功
+
+目前的下行行為是：
+
+- `ack`：印出雲端處理結果
+- `config`：更新本地 in-memory 設定並印出最新 config
+- `restart`：執行模擬重啟流程並保留 MQTT 連線，方便測試
 
 ## 重要檔案
 

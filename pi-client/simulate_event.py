@@ -186,10 +186,36 @@ def build_payload(args: argparse.Namespace, image_path: Path | None) -> dict[str
     return payload
 
 
+def handle_config_message(state: dict[str, Any], payload: dict[str, Any]) -> None:
+    state["config"].update(payload)
+    print("Applied config update:")
+    print(json.dumps(state["config"], indent=2, ensure_ascii=False))
+
+
+
+def handle_restart_message(state: dict[str, Any], payload: dict[str, Any]) -> None:
+    state["restart_count"] += 1
+    print(
+        "Received restart command. "
+        f"Simulating device restart #{state['restart_count']} (force={payload.get('force', False)})"
+    )
+    print("Restart simulation complete. MQTT client remains connected for testing.")
+
+
+
 def create_client(args: argparse.Namespace) -> mqtt.Client:
     client = mqtt.Client(client_id=args.client_id, protocol=mqtt.MQTTv311)
     client.reconnect_delay_set(min_delay=1, max_delay=32)
     topics = build_topics(args)
+    state: dict[str, Any] = {
+        "config": {
+            "node_id": args.node,
+            "broker": args.broker,
+            "keepalive": args.keepalive,
+            "qos": args.qos,
+        },
+        "restart_count": 0,
+    }
 
     def on_connect(client: mqtt.Client, userdata: object, flags: dict[str, Any], rc: int) -> None:
         if rc == 0:
@@ -221,6 +247,10 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
             print(payload_text)
         else:
             print(json.dumps(parsed, indent=2, ensure_ascii=False))
+            if message.topic == topics["config"] and isinstance(parsed, dict):
+                handle_config_message(state, parsed)
+            elif message.topic == topics["restart"] and isinstance(parsed, dict):
+                handle_restart_message(state, parsed)
 
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
