@@ -1,8 +1,8 @@
 # API Contract
 
-這份文件是 backend、frontend、Pi client 之間的共同約定。除非三邊都同步更新，否則不要改 endpoint path、request field、response field。
+這份文件是 backend、frontend、Pi client 之間的共同約定。除非三邊都同步更新，否則不要改 endpoint path、response field、MQTT topic、payload field。
 
-Integration / Docs owner 需要維護這份文件。只要 backend API、frontend API client、或 Pi event payload 有改，這份文件也要同步更新。
+Integration / Docs owner 需要維護這份文件。只要 backend API、frontend API client、或 Pi event topic / payload 有改，這份文件也要同步更新。
 
 Base URL for local development:
 
@@ -114,26 +114,30 @@ Response:
 
 ## Pi Events
 
-### POST `/api/pi/events`
+Pi node 的主要整合介面是 MQTT，不是直接呼叫 backend HTTP。
 
-Pi node 的主要整合 endpoint。
-
-Content type:
+### Publish Topic
 
 ```text
-multipart/form-data
+guardianrack/pi/{node_id}/events
 ```
 
-Form fields:
+Examples:
 
+- `guardianrack/pi/ground_guardian/events`
+- `guardianrack/pi/exit_guardian/events`
+
+### Payload fields
+
+- `event_id`: required，UUID，用於 idempotency
 - `node_id`: required，例如 `ground_guardian`、`exit_guardian`
 - `event_type`: required
+- `timestamp`: required，ISO timestamp
 - `umbrella_id`: optional
 - `session_id`: optional
 - `zone`: optional，例如 `A`、`B`、`C`
-- `timestamp`: optional ISO timestamp
-- `metadata`: optional JSON object string
-- `image`: optional image file
+- `metadata`: optional JSON object
+- `image`: optional object；測試可放 base64，正式環境建議改成 S3 URL 或 pre-signed upload flow
 
 Supported `event_type`:
 
@@ -142,15 +146,38 @@ Supported `event_type`:
 - `umbrella_exit`
 - `heartbeat`
 
-Response:
+Payload example:
 
 ```json
 {
   "event_id": "event-id",
-  "affected_umbrella": null,
-  "message": "Heartbeat received from ground_guardian."
+  "node_id": "ground_guardian",
+  "event_type": "object_added",
+  "timestamp": "2026-04-30T12:34:56Z",
+  "umbrella_id": "umbrella-id",
+  "session_id": "session-id",
+  "zone": "B",
+  "metadata": {
+    "confidence": 0.91
+  },
+  "image": {
+    "filename": "event.jpg",
+    "size_bytes": 65536,
+    "base64": "..."
+  }
 }
 ```
+
+### Consumer responsibility
+
+- AWS IoT Core 透過 rule 將事件轉送到 Lambda 或其他 consumer。
+- Consumer 負責驗證 payload、處理圖片、更新 umbrella 狀態、寫入 `pi_events`。
+- Frontend 只透過 backend HTTP API 讀資料，不直接碰 MQTT。
+
+### Legacy compatibility
+
+- `POST /api/pi/events` 目前仍存在於 backend codebase，方便 local development 或相容測試。
+- 文件與後續設計以 MQTT contract 為主，不再把這個 HTTP route 當成 Pi 正式整合路徑。
 
 ## Dashboard
 
@@ -178,6 +205,6 @@ Recent umbrellas, newest first.
 ## 不要破壞的 contract
 
 - Frontend 依賴 `umbrella_id`、`protection_mode`、`status`、`evidence_sources`、圖片 URL 欄位。
-- Pi client 依賴 `/api/pi/events` 的 form field 名稱。
+- Pi client 依賴 MQTT topic 與 payload field 名稱。
 - Dashboard 依賴 summary count 欄位名稱。
 - `image_url`、`owner_photo_url`、`scene_crop_url` 可以是 relative URL，例如 `/uploads/...`。

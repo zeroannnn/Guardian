@@ -29,6 +29,12 @@ Backend FastAPI  --------------------> PostgreSQL
         +-- vision_adapter mock features
         ^
         |
+Lambda / MQTT consumer
+        ^
+        |
+AWS IoT Core
+        ^
+        |
 Pi client / Raspberry Pi camera node
   object_added
   object_removed
@@ -79,8 +85,8 @@ Pi client:
 
 - 目前模擬 Raspberry Pi camera node。
 - 最終成果應演進成 real Pi node reference client。
-- 呼叫 `POST /api/pi/events`。
-- 上傳 event image 和 metadata。
+- 發布 MQTT payload 到 AWS IoT Core。
+- 上傳 event image 和 metadata，正式環境優先用 S3 URL 或 pre-signed upload。
 - 處理 camera capture、edge event detection、heartbeat、retry。
 
 Vision:
@@ -118,7 +124,9 @@ Integration / Docs:
 - Backend 不直接依賴 heavy ML package。
 - 圖片 storage 透過 abstraction，local dev 用 filesystem，AWS 可換 S3。
 - Database local 用 PostgreSQL，AWS 可換 RDS。
-- Pi 目前先用 HTTP POST，未來可改 AWS IoT Core MQTT。
+- Pi event 的主要整合介面是 AWS IoT Core MQTT。
+- Web app 仍透過 HTTP API 與 backend 溝通。
+- MQTT 訊息應經由 IoT rule、Lambda 或 consumer 寫入資料庫與儲存層。
 
 ## MVP 限制
 

@@ -47,10 +47,17 @@ React + Vite frontend  --->  FastAPI backend  --->  PostgreSQL
                                  |
                                  +-- LocalStorage /uploads
                                  |
+                                 +-- vision_adapter mock features
+                                 ^
+                                 |
+                    Lambda / MQTT consumer
+                                 ^
+                                 |
+                        AWS IoT Core MQTT broker
+                                 ^
+                                 |
 Raspberry Pi simulator ----------+
   object_added / object_removed / umbrella_exit / heartbeat
-                                 |
-                                 +-- vision_adapter mock features
 ```
 
 更多架構細節看 [docs/architecture.md](docs/architecture.md)。
@@ -192,7 +199,7 @@ Frontend:
 Pi / Ground Guardian:
 
 - 偵測 umbrella placement / removal。
-- 呼叫 `POST /api/pi/events`。
+- 發布 MQTT event 到 AWS IoT Core。
 - 上傳 scene crop 或 event image。
 - 把目前 simulator 演進成 real Pi node client。
 - 處理 camera capture、網路不穩、edge-side event trigger。
@@ -200,7 +207,7 @@ Pi / Ground Guardian:
 Pi / Exit Guardian:
 
 - 捕捉 exit evidence。
-- 呼叫 `POST /api/pi/events` with `umbrella_exit`。
+- 發布 `umbrella_exit` MQTT event。
 - 和 Ground Guardian 共用穩定的 Pi client pattern。
 
 ML/Vision:
@@ -270,7 +277,7 @@ curl -sS http://localhost:8000/health
 - Database: Amazon RDS PostgreSQL。
 - Image storage: 把 `LocalStorage` 換成 S3。
 - Frontend: S3 + CloudFront 或 AWS Amplify。
-- Pi events: 目前用 HTTP，未來可改 AWS IoT Core MQTT。
+- Pi events: 使用 AWS IoT Core MQTT，經由 IoT rule / Lambda 或 consumer 寫入資料庫與儲存層。
 - Notifications: 目前只 log，未來可接 SNS、SES、LINE Bot。
 
 細節看 [docs/deployment-notes.md](docs/deployment-notes.md)。

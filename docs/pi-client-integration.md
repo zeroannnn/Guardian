@@ -77,7 +77,9 @@ AWS IoT Core
 ### Topic 命名規則
 
 ```text
-guardianrack/pi/{node_id}/{resource}/{action}
+guardianrack/pi/{node_id}/events
+guardianrack/control/{node_id}/{action}
+guardianrack/pi/{node_id}/ack
 ```
 
 ### 使用中的 Topic
@@ -86,9 +88,13 @@ guardianrack/pi/{node_id}/{resource}/{action}
 
 | Topic | Payload | QoS | 頻率 |
 |-------|---------|-----|------|
-| `guardianrack/pi/{node_id}/events` | 事件 JSON | 1 | 事件發生時 |
-| `guardianrack/pi/{node_id}/heartbeat` | `{ timestamp, status }` | 0 | 每 60 秒 |
-| `guardianrack/pi/{node_id}/diagnostic` | CPU、記憶體、連線資訊 | 0 | 每 5 分鐘 |
+| `guardianrack/pi/{node_id}/events` | 事件 JSON，包含 `object_added`、`object_removed`、`umbrella_exit`、`heartbeat` | 依事件類型決定 | 事件發生時 |
+
+備註：
+
+- 目前 `simulate_event.py` 會把所有 `event_type` 都發布到 `guardianrack/pi/{node_id}/events`。
+- `heartbeat` 建議使用 QoS 0；重要事件建議使用 QoS 1。
+- `diagnostic` topic 可保留為未來擴充，不列為目前 contract。
 
 #### 雲端 → 裝置（後端發布，Pi 訂閱）
 
@@ -178,14 +184,23 @@ guardianrack/pi/{node_id}/{resource}/{action}
       "Effect": "Allow",
       "Action": ["iot:Publish"],
       "Resource": [
-        "arn:aws:iot:us-east-1:123456789:topicfilter/guardianrack/pi/${iot:Connection.Thing.ThingName}/*"
+        "arn:aws:iot:us-east-1:123456789:topic/guardianrack/pi/${iot:Connection.Thing.ThingName}/*"
       ]
     },
     {
       "Effect": "Allow",
       "Action": ["iot:Subscribe"],
       "Resource": [
-        "arn:aws:iot:us-east-1:123456789:topicfilter/guardianrack/control/${iot:Connection.Thing.ThingName}/*"
+        "arn:aws:iot:us-east-1:123456789:topicfilter/guardianrack/control/${iot:Connection.Thing.ThingName}/*",
+        "arn:aws:iot:us-east-1:123456789:topicfilter/guardianrack/pi/${iot:Connection.Thing.ThingName}/ack"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["iot:Receive"],
+      "Resource": [
+        "arn:aws:iot:us-east-1:123456789:topic/guardianrack/control/${iot:Connection.Thing.ThingName}/*",
+        "arn:aws:iot:us-east-1:123456789:topic/guardianrack/pi/${iot:Connection.Thing.ThingName}/ack"
       ]
     }
   ]
@@ -210,7 +225,7 @@ export AWS_IOT_CA_PATH="/path/to/AmazonRootCA1.pem"
 export AWS_IOT_THING_NAME="ground_guardian"
 ```
 
-正式環境使用 **AWS Secrets Manager** 或受保護的裝置檔案系統來保存憑證。
+正式環境不要把裝置私鑰當成一般應用程式 secret 來管理。較合理的做法是把憑證與 private key 保存在 Pi 的受保護檔案系統，或使用 secure element / TPM；Secrets Manager 留給 server-side secret。
 
 ---
 
@@ -227,8 +242,8 @@ export AWS_IOT_THING_NAME="ground_guardian"
 ### GuardianRack 設定
 
 - `object_added`、`object_removed`、`umbrella_exit`：使用 **QoS 1**
-- `heartbeat`：使用 **QoS 0**
-- 控制訊息：使用 **QoS 1**
+- `heartbeat`：建議使用 **QoS 0**
+- 控制訊息與 ack：使用 **QoS 1**
 
 ### Pi 端離線緩衝
 
