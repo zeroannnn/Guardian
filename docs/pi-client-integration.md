@@ -383,3 +383,24 @@ aws iot set-v2-logging-options \
 - `AWS/IoT.Connect.Success`：連線成功次數
 - `AWS/IoT.Publish.Success`：發布成功次數
 - `AWS/IoT.Subscribe.Success`：訂閱成功次數
+
+---
+
+## 已驗證流程
+
+目前 GuardianRack 已完成以下 AWS IoT Core 真實驗證：
+
+1. 以 X.509 certificate、private key、Amazon Root CA 1 連上 `iot:Data-ATS` endpoint
+2. 從 Pi client publish `guardianrack/pi/ground_guardian/events`
+3. 從 AWS IoT Core MQTT test client 發送：
+   - `guardianrack/pi/ground_guardian/ack`
+   - `guardianrack/control/ground_guardian/config`
+   - `guardianrack/control/ground_guardian/restart`
+4. Pi client 可成功收到以上三種下行訊息
+
+這代表目前已驗證成功的能力包含：
+
+- AWS IoT Core mTLS 連線
+- Pi -> AWS event publish
+- AWS -> Pi `ack / control` 下行路徑
+- publish 後維持連線等待控制訊息

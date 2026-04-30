@@ -21,3 +21,8 @@ backend/app/static_uploads/*
 
 ## macOS
 .DS_Store
+
+## pi certificate
+*.crt
+*.key
+*.pem

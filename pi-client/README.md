@@ -158,6 +158,87 @@ python simulate_event.py \
 - `guardianrack/control/{node_id}/config`
 - `guardianrack/control/{node_id}/restart`
 
+## AWS IoT Core 驗證流程
+
+以下是目前已驗證成功的最小 AWS 實測流程：
+
+1. 在 `us-east-1` 建立 IoT Thing，例如 `ground_guardian`
+2. 自動產生 certificate，下載：
+   - device certificate
+   - private key
+   - Amazon Root CA 1
+3. 建立並附加 IoT policy 到該 certificate
+4. 取得 `iot:Data-ATS` endpoint，例如：
+
+```text
+a3asqwmqy83qy6-ats.iot.us-east-1.amazonaws.com
+```
+
+5. 用 `--stay-connected` 啟動 Pi client：
+
+```bash
+python simulate_event.py \
+  --broker a3asqwmqy83qy6-ats.iot.us-east-1.amazonaws.com \
+  --port 8883 \
+  --client-id ground_guardian \
+  --cert /absolute/path/to/device.pem.crt \
+  --key /absolute/path/to/private.pem.key \
+  --ca /absolute/path/to/AmazonRootCA1.pem \
+  --node ground_guardian \
+  --event heartbeat \
+  --stay-connected
+```
+
+6. 在 AWS IoT Core MQTT test client 發送下行訊息驗證 Pi 是否收到：
+
+`ack`
+
+Topic:
+
+```text
+guardianrack/pi/ground_guardian/ack
+```
+
+Payload:
+
+```json
+{"event_id":"test-1","status":"accepted","message":"ok"}
+```
+
+`config`
+
+Topic:
+
+```text
+guardianrack/control/ground_guardian/config
+```
+
+Payload:
+
+```json
+{"heartbeat_interval":60,"zone":"B"}
+```
+
+`restart`
+
+Topic:
+
+```text
+guardianrack/control/ground_guardian/restart
+```
+
+Payload:
+
+```json
+{"force":true}
+```
+
+如果以上三種訊息都能在 `simulate_event.py` terminal 看到 `RECEIVE ...` 與 JSON payload，代表：
+
+- AWS IoT Core mTLS 連線成功
+- Pi event publish 成功
+- AWS -> Pi 下行 `ack / control` 路徑成功
+
 ## 重要檔案
 
 - `simulate_event.py`: Pi event simulator。
