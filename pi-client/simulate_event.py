@@ -1,16 +1,44 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import os
 import json
+import ssl
 from pathlib import Path
 from typing import Any
+from datetime import datetime, timezone
+import uuid
 
-import requests
+import paho.mqtt.client as mqtt
+
+
+MAX_IMAGE_BYTES = 64 * 1024
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Simulate GuardianRack Raspberry Pi camera events.")
-    parser.add_argument("--backend", default="http://localhost:8000", help="Backend base URL")
+    parser = argparse.ArgumentParser(description="Simulate GuardianRack Raspberry Pi camera events over MQTT.")
+    parser.add_argument(
+        "--broker",
+        default=os.getenv("AWS_IOT_ENDPOINT", "localhost"),
+        help="MQTT broker host, for example xxxxxxxx-ats.iot.ap-northeast-1.amazonaws.com",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("MQTT_PORT", "8883")),
+        help="MQTT broker port. Use 8883 for TLS and 1883 for local dev broker.",
+    )
+    parser.add_argument(
+        "--client-id",
+        default=os.getenv("AWS_IOT_THING_NAME", "guardianrack-simulator"),
+        help="MQTT client id. Should match the device identity in AWS IoT Core.",
+    )
+    parser.add_argument(
+        "--topic-prefix",
+        default="guardianrack/pi",
+        help="MQTT topic prefix. Default: guardianrack/pi",
+    )
     parser.add_argument("--node", required=True, help="Node id, e.g. ground_guardian or exit_guardian")
     parser.add_argument(
         "--event",
@@ -24,6 +52,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timestamp", help="ISO timestamp. Defaults to backend receive time.")
     parser.add_argument("--metadata", help="JSON object string with extra event metadata")
     parser.add_argument("--image", help="Path to image file to upload")
+    parser.add_argument("--cert", default=os.getenv("AWS_IOT_CERT_PATH"), help="Device certificate PEM path")
+    parser.add_argument("--key", default=os.getenv("AWS_IOT_KEY_PATH"), help="Device private key PEM path")
+    parser.add_argument("--ca", default=os.getenv("AWS_IOT_CA_PATH"), help="CA root certificate PEM path")
+    parser.add_argument(
+        "--qos",
+        type=int,
+        choices=[0, 1, 2],
+        default=1,
+        help="MQTT QoS level. Events should usually use QoS 1.",
+    )
+    parser.add_argument(
+        "--keepalive",
+        type=int,
+        default=60,
+        help="MQTT keepalive interval in seconds.",
+    )
     return parser.parse_args()
 
 
@@ -52,34 +96,125 @@ def build_form(args: argparse.Namespace) -> dict[str, str]:
     return form
 
 
+def parse_metadata(args: argparse.Namespace) -> dict[str, Any] | None:
+    if not args.metadata:
+        return None
+    try:
+        parsed: Any = json.loads(args.metadata)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"--metadata must be valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise SystemExit("--metadata must be a JSON object")
+    return parsed
+
+
+def encode_image(image_path: Path) -> dict[str, Any]:
+    image_bytes = image_path.read_bytes()
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise SystemExit(
+            f"Image is too large for MQTT payload ({len(image_bytes)} bytes > {MAX_IMAGE_BYTES} bytes). "
+            "Use a smaller image or switch to S3 pre-signed upload for production."
+        )
+
+    return {
+        "filename": image_path.name,
+        "content_type": "image/jpeg",
+        "size_bytes": len(image_bytes),
+        "base64": base64.b64encode(image_bytes).decode("ascii"),
+    }
+
+
+def build_payload(args: argparse.Namespace, image_path: Path | None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "event_id": str(uuid.uuid4()),
+        "node_id": args.node,
+        "event_type": args.event,
+        "timestamp": args.timestamp or datetime.now(timezone.utc).isoformat(),
+    }
+
+    optional_fields = {
+        "umbrella_id": args.umbrella_id,
+        "session_id": args.session_id,
+        "zone": args.zone,
+    }
+    for key, value in optional_fields.items():
+        if value:
+            payload[key] = value
+
+    metadata = parse_metadata(args)
+    if metadata is not None:
+        payload["metadata"] = metadata
+
+    if image_path:
+        payload["image"] = encode_image(image_path)
+
+    return payload
+
+
+def create_client(args: argparse.Namespace) -> mqtt.Client:
+    client = mqtt.Client(client_id=args.client_id, protocol=mqtt.MQTTv311)
+    client.reconnect_delay_set(min_delay=1, max_delay=32)
+
+    def on_connect(client: mqtt.Client, userdata: object, flags: dict[str, Any], rc: int) -> None:
+        if rc == 0:
+            print(f"Connected to MQTT broker: {args.broker}:{args.port}")
+        else:
+            raise SystemExit(f"MQTT connection failed with code {rc}")
+
+    def on_disconnect(client: mqtt.Client, userdata: object, rc: int) -> None:
+        if rc != 0:
+            print(f"Unexpected MQTT disconnect: {rc}")
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+
+    if args.cert and args.key and args.ca:
+        client.tls_set(
+            ca_certs=args.ca,
+            certfile=args.cert,
+            keyfile=args.key,
+            cert_reqs=ssl.CERT_REQUIRED,
+            tls_version=ssl.PROTOCOL_TLS_CLIENT,
+        )
+        client.tls_insecure_set(False)
+
+    return client
+
+
 def main() -> None:
     args = parse_args()
-    url = f"{args.backend.rstrip('/')}/api/pi/events"
-    form = build_form(args)
-    files = None
-    file_handle = None
+    image_path = None
+    if args.image:
+        image_path = Path(args.image)
+        if not image_path.exists():
+            raise SystemExit(f"Image not found: {image_path}")
+
+    payload = build_payload(args, image_path)
+    topic = f"{args.topic_prefix.rstrip('/')}/{args.node}/events"
+    client = create_client(args)
 
     try:
-        if args.image:
-            image_path = Path(args.image)
-            if not image_path.exists():
-                raise SystemExit(f"Image not found: {image_path}")
-            file_handle = image_path.open("rb")
-            files = {"image": (image_path.name, file_handle)}
+        client.connect(args.broker, args.port, keepalive=args.keepalive)
+        client.loop_start()
 
-        response = requests.post(url, data=form, files=files, timeout=20)
-        print(f"POST {url}")
-        print(f"HTTP {response.status_code}")
-        try:
-            print(json.dumps(response.json(), indent=2))
-        except ValueError:
-            print(response.text)
-        response.raise_for_status()
-    except requests.RequestException as exc:
-        raise SystemExit(f"Request failed: {exc}") from exc
+        info = client.publish(topic, json.dumps(payload), qos=args.qos)
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            raise SystemExit(f"MQTT publish failed with code {info.rc}")
+
+        print(f"PUBLISH {topic}")
+        print(f"MQTT qos={args.qos}")
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+        info.wait_for_publish()
+        if not info.is_published():
+            raise SystemExit("MQTT publish did not complete")
+
+        print("Event published successfully")
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise SystemExit(f"MQTT request failed: {exc}") from exc
     finally:
-        if file_handle:
-            file_handle.close()
+        client.loop_stop()
+        client.disconnect()
 
 
 if __name__ == "__main__":

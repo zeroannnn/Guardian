@@ -1,40 +1,101 @@
 # Pi Client 說明
 
-這個資料夾目前是 Raspberry Pi camera node 的模擬器。它用 Python script 送 multipart/form-data 到 backend，讓團隊可以在沒有真 Pi camera 的情況下測試 event flow。
+這個資料夾目前是 Raspberry Pi camera node 的模擬器。它用 Python script 透過 MQTT 發送事件到 AWS IoT Core，讓團隊可以在沒有真 Pi camera 的情況下測試 event flow。
 
 完整成果中，這裡應該演進成 Pi node reference client：真實 camera capture、edge-side event detection、image upload、node heartbeat 都可以從這份 script 擴充。
+
+## MQTT 版是什麼
+
+MQTT 是一種輕量級的訊息傳遞協定，適合裝置端、感測器、edge device 這類連線不穩定或頻寬有限的場景。
+
+在這個專案裡，`simulate_event.py` 會把事件發到 AWS IoT Core 的 MQTT topic，而不是像以前那樣直接打 HTTP API。
+
+### 這樣做的好處
+
+- 裝置端比較適合長連線與低頻寬傳輸
+- 可以用 QoS 控制送達可靠性
+- AWS IoT Core 可以搭配 X.509 憑證與 mTLS，比單純 API key 更適合 Pi 裝置
+- 之後如果要接 Rules Engine、Lambda、DynamoDB、S3，會比較自然
+
+### 這個版本的限制
+
+- 圖片會先轉成 base64 放進 payload，所以只適合小圖片或測試用途
+- 正式環境通常會改成「圖片上傳到 S3，MQTT 只送 metadata 與圖片 URL」
+- 目前還沒有完整的本地 offline queue，主要依賴 MQTT QoS 與 broker reconnect
 
 ## 這份程式在做什麼
 
 - 模擬 Ground Guardian Pi node。
 - 模擬 Exit Guardian Pi node。
 - 送出 `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
-- 可選擇上傳圖片檔案。
-- 印出 backend response，方便 demo 和 debug。
+- 可選擇帶圖片，圖片會在 MQTT payload 裡轉成 base64。
+- 印出送出的 topic 與 JSON payload，方便 demo 和 debug。
 
 ## 怎麼跑
 
-先啟動 backend：
+### 1. 先準備 Python 環境
 
 ```bash
-cd guardianrack
-docker compose up --build
-```
-
-安裝 Python dependency。專案統一使用 repo root 的 `.venv`，不要在各子資料夾建立多個 venv：
-
-```bash
-cd guardianrack
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r backend/requirements.txt -r pi-client/requirements.txt -r vision/requirements.txt
 cd pi-client
 ```
 
+### 2. 本機測試：用 Mosquitto 當 broker
+
+如果你還沒有 AWS IoT Core，可以先用本機 MQTT broker 測試流程。
+
+```bash
+# macOS
+brew install mosquitto
+
+# 啟動 broker
+mosquitto -p 1883
+```
+
+然後執行：
+
+```bash
+python simulate_event.py \
+  --broker localhost \
+  --port 1883 \
+  --node ground_guardian \
+  --event heartbeat
+```
+
+### 3. AWS IoT Core 測試
+
+如果你要測 AWS IoT Core，請先準備：
+
+- AWS IoT endpoint
+- device certificate (`--cert`)
+- device private key (`--key`)
+- CA root certificate (`--ca`)
+
+範例：
+
+```bash
+python simulate_event.py \
+  --broker xxxxxxxx-ats.iot.ap-northeast-1.amazonaws.com \
+  --port 8883 \
+  --client-id ground_guardian \
+  --cert /path/to/device.cert.pem \
+  --key /path/to/device.private.key \
+  --ca /path/to/AmazonRootCA1.pem \
+  --node ground_guardian \
+  --event object_added \
+  --umbrella-id <umbrella_id> \
+  --zone B \
+  --image sample_images/umbrella_black.jpg
+```
+
 送 heartbeat：
 
 ```bash
 python simulate_event.py \
+  --broker localhost \
+  --port 1883 \
   --node ground_guardian \
   --event heartbeat
 ```
@@ -43,6 +104,8 @@ python simulate_event.py \
 
 ```bash
 python simulate_event.py \
+  --broker localhost \
+  --port 1883 \
   --node ground_guardian \
   --event object_added \
   --umbrella-id <umbrella_id> \
@@ -54,6 +117,8 @@ python simulate_event.py \
 
 ```bash
 python simulate_event.py \
+  --broker localhost \
+  --port 1883 \
   --node ground_guardian \
   --event object_removed \
   --umbrella-id <umbrella_id> \
@@ -65,36 +130,90 @@ python simulate_event.py \
 
 ```bash
 python simulate_event.py \
+  --broker localhost \
+  --port 1883 \
   --node exit_guardian \
   --event umbrella_exit \
   --umbrella-id <umbrella_id> \
   --image sample_images/exit.jpg
 ```
 
-如果 backend 不在 localhost：
+### 4. 參數快速說明
 
-```bash
-python simulate_event.py \
-  --backend https://your-backend-url \
-  --node ground_guardian \
-  --event heartbeat
-```
+- `--broker`：MQTT broker 位址；AWS IoT Core 時填 endpoint
+- `--port`：MQTT port；本機 broker 常用 `1883`，AWS IoT Core 用 `8883`
+- `--client-id`：MQTT client id；建議與 Thing name 一致
+- `--cert` / `--key` / `--ca`：AWS IoT Core 需要的憑證
+- `--topic-prefix`：預設 `guardianrack/pi`
+- `--qos`：建議事件用 `1`
+- `--metadata`：JSON object 字串，例如 `'{"confidence": 0.91}'`
 
 ## 重要檔案
 
 - `simulate_event.py`: Pi event simulator。
-- `requirements.txt`: 目前只有 `requests`。
+- `requirements.txt`: 目前包含 `paho-mqtt`。
 - `sample_images/README.md`: 說明 demo image 應該放哪裡。
 
 ## Pi 同學要做什麼
 
-- 先用 `simulate_event.py` 熟悉 backend API contract。
-- 之後把 image path 換成 Pi camera capture 出來的圖片。
+- 先用 `simulate_event.py` 熟悉 MQTT topic 與 payload 格式。
+- 之後把 image path 換成 Pi camera capture 出來的圖片，或改成上傳到 S3 後只送圖片 URL。
 - Ground Guardian node 主要送 `object_added` 和 `object_removed`。
 - Exit Guardian node 主要送 `umbrella_exit`。
 - 如果有實作偵測邏輯，可以把 confidence、color、type 放進 `--metadata`。
 - 和 ML/Vision 同學合作，決定 frame difference / detection 要跑在 Pi 還是離線分析。
-- 和 Backend / Cloud 同學確認 Pi node authentication 或 token 方式。
+- 和 Backend / Cloud 同學確認 Pi node authentication、X.509 憑證與 IoT policy。
+
+## Backend / Frontend 同學怎麼測試
+
+### Backend 同學
+
+Backend 的測試重點不是去「呼叫 MQTT」，而是確認 **AWS IoT Core 收到事件後，後端是否有正確處理**。
+
+建議測試方式：
+
+1. 啟動 backend 或 Lambda consumer
+2. 用 `simulate_event.py` 發一筆 MQTT 事件
+3. 確認以下結果：
+   - AWS IoT Rules Engine 有沒有成功觸發
+   - Lambda / consumer 有沒有收到 payload
+   - DynamoDB / PostgreSQL 有沒有正確寫入
+   - S3 圖片有沒有上傳成功
+   - CloudWatch log 有沒有出現成功或失敗資訊
+
+如果 backend 同學要單獨測邏輯，可以先做一個 **MQTT subscriber mock**，直接訂閱 `guardianrack/pi/+/events`，拿到 payload 後跑既有商業邏輯。
+
+### Frontend 同學
+
+Frontend 不需要直接碰 MQTT。Frontend 的測試方式通常是：
+
+1. 先用 `simulate_event.py` 發事件
+2. 確認 backend 的資料庫已更新
+3. 前端透過原本的 API 讀取狀態，例如：
+   - session / umbrella 狀態頁
+   - dashboard summary
+   - event timeline
+
+如果前端要看即時更新，可以測：
+
+- 頁面輪詢 backend API
+- SSE / WebSocket（如果之後有做）
+
+### 團隊最實際的測試流程
+
+```text
+simulate_event.py 發 MQTT 事件
+  ↓
+AWS IoT Core 接收
+  ↓
+Rules Engine 轉送 Lambda / consumer
+  ↓
+資料寫入 DB / S3 / CloudWatch
+  ↓
+Frontend 從 backend API 讀狀態
+```
+
+這樣 backend、frontend、Pi 三邊就可以分工測，不用每個人都直接碰 MQTT 協定細節。
 
 ## 從目前 codebase 到完整成果的 Pi / AIoT loading
 
@@ -102,28 +221,28 @@ python simulate_event.py \
 - Edge event detection: 從手動 simulator 變成自動判斷 object added / removed。
 - Node reliability: heartbeat、retry、網路中斷處理、錯誤紀錄。
 - Field calibration: camera angle、lighting、雨天環境、傘堆遮擋。
-- Backend integration: 穩定呼叫 `POST /api/pi/events`，上傳 metadata 和 image。
+- Backend integration: 穩定發布 MQTT events，讓 AWS IoT Rules Engine 轉送到 Lambda 或其他後端服務。
 - Deployment: 開機自動啟動、node id 設定、現場維護流程。
 
 ## 不要破壞的地方
 
-- `POST /api/pi/events` 的 form field 名稱要保持：
-  `node_id`、`event_type`、`umbrella_id`、`session_id`、`zone`、`timestamp`、`metadata`、`image`。
+- MQTT payload 建議保留：
+  `event_id`、`node_id`、`event_type`、`umbrella_id`、`session_id`、`zone`、`timestamp`、`metadata`、`image`。
 - `event_type` 目前只支援：
   `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
 - `metadata` 要是 JSON object 字串，例如 `'{"confidence": 0.91}'`。
-- 上傳圖片欄位名稱要叫 `image`。
+- `image` 在 MQTT 版中會被轉成 base64，正式環境建議改成 S3 URL 或分段傳輸。
 
 ## 已知限制
 
 - 這只是 simulator，還沒有接真 camera。
 - 不會自動辨識 umbrella id。
-- 沒有 retry queue 或 offline buffering。
-- 沒有 MQTT，目前是直接 HTTP POST。
+- 還沒有完整的 offline queue；目前先依賴 MQTT QoS 與 broker reconnect。
+- 不再直接 HTTP POST；現在改成 MQTT publish。
 
 ## 常用指令
 
 ```bash
 python simulate_event.py --help
-python simulate_event.py --node ground_guardian --event heartbeat
+python simulate_event.py --broker localhost --port 1883 --node ground_guardian --event heartbeat
 ```
