@@ -58,7 +58,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--qos",
         type=int,
-        choices=[0, 1, 2],
+        choices=[0, 1],
         default=1,
         help="MQTT QoS level. Events should usually use QoS 1.",
     )
