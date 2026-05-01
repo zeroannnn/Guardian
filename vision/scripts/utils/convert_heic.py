@@ -7,7 +7,7 @@ import pi_heif
 from PIL import Image
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 INPUT_DIR = ROOT / "vision/img"
 OUTPUT_DIR = ROOT / "vision/img_converted"
 

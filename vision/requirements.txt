@@ -4,3 +4,5 @@ numpy==2.2.1
 matplotlib
 PyYAML
 ultralytics
+open-clip-torch
+torch

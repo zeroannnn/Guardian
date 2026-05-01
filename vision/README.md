@@ -6,16 +6,27 @@
 
 ```text
 vision/
-  vision.py                  # 輕量 placeholder API：feature、similarity、frame diff
+  vision.py                  # 輕量 API：feature、similarity、frame diff、CLIP embedding
   configs.yaml               # 唯一訓練設定檔
   requirements.txt           # vision + YOLO training dependencies
+  clip/
+    encoder.py               # CLIP image encoder，用於 Enhanced Mode matching
   scripts/
-    download_openimages_umbrella.py
-    download_coco_umbrella.py
-    build_mixed_umbrella_dataset.py
-    train.py                 # 本機 YOLO training
-    inference.py             # 本機 YOLO inference
-    convert_heic.py          # HEIC → JPEG 轉換工具
+    clip/
+      inference.py           # CLIP embedding / similarity 測試
+      benchmark.py           # CLIP latency benchmark
+      pairwise.py            # img_converted 全部兩兩比較
+    yolo/
+      train.py               # 本機 YOLO training
+      inference.py           # 本機 YOLO inference
+      merge_results.py       # 合併 YOLO results.csv / results.png
+      upload_weights_and_train.sh
+    download/
+      openimages_umbrella.py
+      coco_umbrella.py
+      build_mixed_dataset.py
+    utils/
+      convert_heic.py        # HEIC → JPEG 轉換工具
   kaggle/
     train.py                 # Kaggle YOLO training
     kernel-metadata.example.json
@@ -28,17 +39,18 @@ vision/
 
 ## Placeholder API
 
-目前 `vision.py` 只提供可替換的 baseline：
+`vision.py` 提供 backend / pi-client 可以先串接的 baseline：
 
 ```python
-from vision import extract_feature, compare_images, detect_frame_difference
+from vision import extract_feature, compare_images, detect_frame_difference, clip_similarity
 
 feature = extract_feature("umbrella.jpg")
 score = compare_images("phone.jpg", "pi_crop.jpg")
 diff = detect_frame_difference("before.jpg", "after.jpg")
+clip_score = clip_similarity("phone.jpg", "pi_crop.jpg")
 ```
 
-這些 function 先讓 backend / pi-client 可以串接，之後可替換成 YOLO、embedding model、tracking 或 multi-modal matching。
+`compare_images` 是輕量 histogram baseline；`clip_similarity` 是 Enhanced Mode 的 cross-view matching baseline。CLIP 可以比較手機近照與 Pi crop，但目前還沒有 fine-tune，也還沒有正式 threshold。
 
 ## Dataset
 
@@ -57,9 +69,9 @@ Class: umbrella
 重新產生資料：
 
 ```bash
-python vision/scripts/download_openimages_umbrella.py --clean --include-train --train-candidates 10000 --limit 10000 --workers 32
-python vision/scripts/download_coco_umbrella.py --clean --workers 32 --negative-limit 3000
-python vision/scripts/build_mixed_umbrella_dataset.py
+python vision/scripts/download/openimages_umbrella.py --clean --include-train --train-candidates 10000 --limit 10000 --workers 32
+python vision/scripts/download/coco_umbrella.py --clean --workers 32 --negative-limit 3000
+python vision/scripts/download/build_mixed_dataset.py
 ```
 
 目前資料仍有 domain mismatch：公開資料偏一般街景/生活場景，不是圖書館門口地上一堆折疊傘。正式成果仍需要補真實場景資料與標註。
@@ -91,19 +103,19 @@ Kaggle 不讀 `configs.yaml`。Kaggle 參數直接寫在 `vision/kaggle/train.py
 Smoke test：
 
 ```bash
-python vision/scripts/train.py smoke
+python vision/scripts/yolo/train.py smoke
 ```
 
 本機 baseline：
 
 ```bash
-python vision/scripts/train.py local
+python vision/scripts/yolo/train.py local
 ```
 
 從既有權重繼續 fine-tune：
 
 ```bash
-python vision/scripts/train.py continue_local
+python vision/scripts/yolo/train.py continue_local
 ```
 
 `continue_local` 目前從 `vision/artifacts/yolo11s-kaggle-latest/best.pt` 開始做 fine-tune，不是精確恢復同一個 optimizer/scheduler state。
@@ -137,7 +149,7 @@ KAGGLE_CONFIG_DIR=.kaggle_runtime .venv/bin/kaggle kernels output gtcoding/guard
 上傳最新 `last.pt` 並立刻開始 Kaggle 繼續訓練：
 
 ```bash
-vision/scripts/upload_weights_and_train.sh
+vision/scripts/yolo/upload_weights_and_train.sh
 ```
 
 這個 script 會把 `vision/artifacts/yolo11s-kaggle-latest/best.pt` 上傳或更新成 Kaggle Dataset：
@@ -165,7 +177,7 @@ Kaggle output 會下載到 `vision/runs/kaggle/`。值得保留的 `best.pt`、`
 合併多次 YOLO run 的 curve：
 
 ```bash
-python vision/scripts/merge_results.py \
+python vision/scripts/yolo/merge_results.py \
   vision/artifacts/yolo11s-kaggle-latest-merged \
   vision/artifacts/yolo11s-kaggle-latest/results.csv \
   vision/runs/kaggle/runs/guardianrack_umbrella_mixed/results.csv
@@ -197,13 +209,13 @@ GuardianRack 最終比較重視 recall 和真實場景表現，因為漏抓地�
 本機 inference 使用 `configs.yaml` 的 `inference` profile：
 
 ```bash
-python vision/scripts/inference.py
+python vision/scripts/yolo/inference.py
 ```
 
 可指定 confidence threshold：
 
 ```bash
-python vision/scripts/inference.py 0.4
+python vision/scripts/yolo/inference.py 0.4
 ```
 
 預設讀取 `vision/img_converted/` 的圖片，輸出到 `vision/runs/inference/`。
@@ -211,10 +223,28 @@ python vision/scripts/inference.py 0.4
 如果有 HEIC 格式的測試圖片（例如 iPhone 拍的），先轉換：
 
 ```bash
-python vision/scripts/convert_heic.py
+python vision/scripts/utils/convert_heic.py
 ```
 
 這會把 `vision/img/` 下的 `.HEIC` 檔轉成 `vision/img_converted/` 的 `.jpg`。
+
+### CLIP Matching
+
+Enhanced Mode 會比較 user phone photo 和 Pi scene crop。現在使用 pretrained CLIP ViT-B/32 做 baseline，不需要 paired dataset 就能先跑 cross-view similarity：
+
+```bash
+python vision/scripts/clip/inference.py phone.jpg pi_crop.jpg
+```
+
+輸出會包含每張圖的 embedding 維度與兩張圖的 cosine similarity。這不是最終 re-id model，只是可運作的 semantic similarity baseline；同色同款雨傘仍可能混淆。
+
+第一次執行會下載 pretrained CLIP weights；之後本機或 Kaggle cache 有權重時就不需要重新下載。
+
+若要分開量 model load time 和 warm inference time：
+
+```bash
+python vision/scripts/clip/benchmark.py phone.jpg pi_crop.jpg
+```
 
 ## Current Model
 
@@ -243,14 +273,14 @@ v8n 數字取自 epoch 90 final；v11s 數字取自 best epoch（Ultralytics 自
 ## 下一步
 
 - 補真實 GuardianRack 場景資料：圖書館入口、地上折疊傘、不同光線、遮擋、多人經過。
-- 實作 phone photo 與 Pi crop 的 matching feature，支援 enhanced multi-modal protection。
+- 用實際 phone photo / Pi crop 測 CLIP similarity threshold，支援 enhanced multi-modal protection。
 - 定義輸出格式：bounding box、confidence、feature、similarity、event metadata，讓 backend 可以穩定存入 DB。
 - 建立 vision inference service，讓 backend 可以呼叫 YOLO detection + embedding matching。
 - 評估 ONNX Runtime export 以降低 CPU inference 延遲。
 
 ## 原則
 
-- `scripts/train.py` 只負責本機 training。
+- `scripts/yolo/train.py` 只負責本機 training。
 - `kaggle/train.py` 只負責 Kaggle training。
 - `configs.yaml` 只放本機 training profiles。
 - `README.md` 是 `vision/` 唯一 Markdown 文件。

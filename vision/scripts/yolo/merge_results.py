@@ -85,7 +85,7 @@ def plot(rows: list[dict[str, str]], output: Path) -> None:
 
 def main() -> int:
     if len(sys.argv) < 4:
-        print("Usage: python vision/scripts/merge_results.py OUT_DIR OLD/results.csv NEW/results.csv [...]", file=sys.stderr)
+        print("Usage: python vision/scripts/yolo/merge_results.py OUT_DIR OLD/results.csv NEW/results.csv [...]", file=sys.stderr)
         return 2
 
     out_dir = Path(sys.argv[1])

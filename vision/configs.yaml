@@ -61,3 +61,11 @@ yolo:
     output: vision/runs/inference
     imgsz: 640
     conf: 0.25
+
+clip:
+  inference:
+    model: ViT-B-32
+    pretrained: openai
+    imgsz: 224
+    device: cpu
+    weights:
