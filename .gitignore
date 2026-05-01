@@ -23,11 +23,17 @@ backend/app/static_uploads/*
 
 ## Vision Generated Files
 yolov*.pt
+runs/
+vision/img/
+vision/img_converted/
 vision/runs/
 vision/artifacts/
 vision/kaggle_upload/
 vision/datasets/**/images/
 vision/datasets/**/labels/
+
+## IDE
+.vscode/
 
 ## macOS
 .DS_Store

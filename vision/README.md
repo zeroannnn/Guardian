@@ -14,8 +14,10 @@ vision/
     download_coco_umbrella.py
     build_mixed_umbrella_dataset.py
     train.py                 # 本機 YOLO training
+    inference.py             # 本機 YOLO inference
+    convert_heic.py          # HEIC → JPEG 轉換工具
   kaggle/
-    train.py                 # Kaggle YOLO smoke training
+    train.py                 # Kaggle YOLO training
     kernel-metadata.example.json
   datasets/
     openimages_umbrella/
@@ -104,7 +106,7 @@ python vision/scripts/train.py local
 python vision/scripts/train.py continue_local
 ```
 
-`continue_local` 目前從 `vision/artifacts/yolov8n-kaggle-latest/last.pt` 開始。這是 fine-tune，不是精確恢復同一個 optimizer/scheduler state。
+`continue_local` 目前從 `vision/artifacts/yolo11s-kaggle-latest/best.pt` 開始做 fine-tune，不是精確恢復同一個 optimizer/scheduler state。
 
 ### Kaggle Training
 
@@ -138,19 +140,19 @@ KAGGLE_CONFIG_DIR=.kaggle_runtime .venv/bin/kaggle kernels output gtcoding/guard
 vision/scripts/upload_weights_and_train.sh
 ```
 
-這個 script 會把 `vision/artifacts/yolov8n-kaggle-latest/last.pt` 上傳或更新成 Kaggle Dataset：
+這個 script 會把 `vision/artifacts/yolo11s-kaggle-latest/best.pt` 上傳或更新成 Kaggle Dataset：
 
 ```text
 gtcoding/guardianrack-yolo-weights
 ```
 
-Kaggle script 如果看到下面這個檔案，就會用 `resume=True` 繼續訓練；沒有就從 `yolov8n.pt` 開始。
+Kaggle script 如果看到下面這個檔案，就會用 `resume=True` 繼續訓練；沒有就從 `yolo11s.pt` 開始。
 
 ```text
 /kaggle/input/guardianrack-yolo-weights/last.pt
 ```
 
-`resume=True` 時，`epochs: 60` 代表訓練到第 60 epoch。如果 checkpoint 已經跑完 30 epochs，下一次會接著跑第 31 到第 60。若只是把 `model` 指到 `.pt` 但不開 `resume=True`，那會是新的 fine-tune run，`epochs: 60` 會再跑 60 個新 epochs。
+`resume=True` 時，`epochs: 90` 代表訓練到第 90 epoch。如果 checkpoint 已經跑完 60 epochs，下一次會接著跑第 61 到第 90。若只是把 `model` 指到 `.pt` 但不開 `resume=True`，那會是新的 fine-tune run，`epochs: 90` 會再跑 90 個新 epochs。
 
 ### Preserve Artifacts
 
@@ -164,8 +166,8 @@ Kaggle output 會下載到 `vision/runs/kaggle/`。值得保留的 `best.pt`、`
 
 ```bash
 python vision/scripts/merge_results.py \
-  vision/artifacts/yolov8n-kaggle-latest-merged \
-  vision/artifacts/yolov8n-kaggle-latest/results.csv \
+  vision/artifacts/yolo11s-kaggle-latest-merged \
+  vision/artifacts/yolo11s-kaggle-latest/results.csv \
   vision/runs/kaggle/runs/guardianrack_umbrella_mixed/results.csv
 ```
 
@@ -190,13 +192,61 @@ results.png
 
 GuardianRack 最終比較重視 recall 和真實場景表現，因為漏抓地上的傘會直接影響保護流程。公開資料上的分數只能當 baseline，不能代表圖書館入口場景已經完成。
 
+## Inference
+
+本機 inference 使用 `configs.yaml` 的 `inference` profile：
+
+```bash
+python vision/scripts/inference.py
+```
+
+可指定 confidence threshold：
+
+```bash
+python vision/scripts/inference.py 0.4
+```
+
+預設讀取 `vision/img_converted/` 的圖片，輸出到 `vision/runs/inference/`。
+
+如果有 HEIC 格式的測試圖片（例如 iPhone 拍的），先轉換：
+
+```bash
+python vision/scripts/convert_heic.py
+```
+
+這會把 `vision/img/` 下的 `.HEIC` 檔轉成 `vision/img_converted/` 的 `.jpg`。
+
+## Current Model
+
+目前最新模型是 YOLO11s，在 Kaggle T4 x2 上訓練 90 epochs。
+
+Artifact 位置：`vision/artifacts/yolo11s-kaggle-latest/`。
+
+### v11s vs v8n Metrics
+
+| Metric | YOLOv8n (舊) | YOLO11s (新) | 改善 |
+| --- | --- | --- | --- |
+| Precision | 0.623 | 0.694 | +7.1% |
+| Recall | 0.501 | 0.602 | +10.1% |
+| mAP50 | 0.549 | 0.643 | +9.4% |
+| mAP50-95 | 0.343 | 0.415 | +7.2% |
+
+v8n 數字取自 epoch 90 final；v11s 數字取自 best epoch（Ultralytics 自動存的 best.pt）。
+
+### 觀察
+
+- Recall 從 0.50 提升到 0.60 是最重要的改善。GuardianRack 重視 recall，漏抓地上的傘 = 保護失效。
+- v11s 在 epoch ~58 之後出現 overfitting（val loss 上升，mAP 微降）。best.pt 是 peak 附近的 checkpoint。
+- 目前瓶頸在 domain gap（公開資料 vs 圖書館場景），不在模型大小。補真實場景資料的效果會比換更大模型好。
+- v11s 是 CPU inference 的甜蜜點（~100-200ms/張），往上 v11m/v11l 延遲翻倍但 mAP 提升有限。
+
 ## 下一步
 
 - 補真實 GuardianRack 場景資料：圖書館入口、地上折疊傘、不同光線、遮擋、多人經過。
-- 訓練更長 epochs，並比較 YOLOv8n / YOLOv8s / YOLO11n 等 baseline。
-- 做 Pi inference benchmark，確認 Raspberry Pi 4 上的 FPS、延遲和可接受解析度。
 - 實作 phone photo 與 Pi crop 的 matching feature，支援 enhanced multi-modal protection。
 - 定義輸出格式：bounding box、confidence、feature、similarity、event metadata，讓 backend 可以穩定存入 DB。
+- 建立 vision inference service，讓 backend 可以呼叫 YOLO detection + embedding matching。
+- 評估 ONNX Runtime export 以降低 CPU inference 延遲。
 
 ## 原則
 

@@ -2,7 +2,7 @@ yolo:
   default: local
 
   smoke:
-    model: yolov8n.pt
+    model: yolo11s.pt
     data: vision/runs/guardianrack_data.yaml
     dataset_root: vision/datasets
     source_train: mixed_umbrella/train.txt
@@ -20,7 +20,7 @@ yolo:
       device: cpu
 
   local:
-    model: yolov8n.pt
+    model: yolo11s.pt
     data: vision/runs/guardianrack_data.yaml
     dataset_root: vision/datasets
     source_train: mixed_umbrella/train.txt
@@ -38,7 +38,7 @@ yolo:
       device: cpu
 
   continue_local:
-    model: vision/artifacts/yolov8n-kaggle-latest/last.pt
+    model: vision/artifacts/yolo11s-kaggle-latest/best.pt
     data: vision/runs/guardianrack_data.yaml
     dataset_root: vision/datasets
     source_train: mixed_umbrella/train.txt
@@ -54,3 +54,10 @@ yolo:
     val:
       imgsz: 640
       device: cpu
+
+  inference:
+    model: vision/artifacts/yolo11s-kaggle-latest/best.pt
+    input: vision/img_converted
+    output: vision/runs/inference
+    imgsz: 640
+    conf: 0.25

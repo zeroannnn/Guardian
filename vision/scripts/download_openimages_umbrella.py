@@ -300,6 +300,18 @@ def clean_outputs(dataset_dir: Path) -> None:
             path.unlink()
 
 
+def collect_existing_image_ids(dataset_dirs: list[str]) -> set[str]:
+    image_ids: set[str] = set()
+    for dataset_dir_text in dataset_dirs:
+        dataset_dir = Path(dataset_dir_text)
+        for split in ["train", "val"]:
+            image_dir = dataset_dir / "images" / split
+            if not image_dir.exists():
+                continue
+            image_ids.update(path.stem for path in image_dir.glob("*.jpg"))
+    return image_ids
+
+
 def build_dataset(args: argparse.Namespace) -> None:
     dataset_dir = Path(args.output)
     cache_dir = dataset_dir / "_cache"
@@ -324,10 +336,12 @@ def build_dataset(args: argparse.Namespace) -> None:
         boxes_by_id.update(train_boxes)
         image_rows.update(stream_train_image_rows(cache_dir / "train_umbrella_images.csv", set(train_boxes)))
 
+    excluded_ids = collect_existing_image_ids(args.exclude_existing_from)
     candidates = [
         image_id
         for image_id, boxes in boxes_by_id.items()
         if image_id in image_rows and (args.include_group_boxes or not all(box.is_group for box in boxes))
+        if image_id not in excluded_ids
     ]
     rng = random.Random(args.seed)
     rng.shuffle(candidates)
@@ -406,6 +420,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--progress-every", type=int, default=100)
     parser.add_argument("--include-group-boxes", action="store_true")
+    parser.add_argument(
+        "--exclude-existing-from",
+        nargs="*",
+        default=[],
+        help="Existing OpenImages-style dataset directories whose image ids should be skipped.",
+    )
     parser.add_argument("--clean", action="store_true")
     return parser.parse_args(argv)
 

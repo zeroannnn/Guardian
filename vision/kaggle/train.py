@@ -5,16 +5,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-DATASET_ROOT = Path("/kaggle/input/guardianrack-vision-datasets")
+DATASET_ROOT = Path("/kaggle/input/datasets/gtcoding/guardianrack-vision-datasets")
 WEIGHT_PATH = Path("/kaggle/input/guardianrack-yolo-weights/last.pt")
 TRAIN_TXT = Path("/kaggle/working/guardianrack_train.txt")
 VAL_TXT = Path("/kaggle/working/guardianrack_val.txt")
 DATA_YAML = Path("/kaggle/working/guardianrack_data.yaml")
 
 TRAIN = {
-    "model": "yolov8n.pt",
+    "model": "yolo11s.pt",
     "data": str(DATA_YAML),
-    "epochs": 60,
+    "epochs": 90,
     "imgsz": 640,
     "batch": 8,
     "device": [0, 1],

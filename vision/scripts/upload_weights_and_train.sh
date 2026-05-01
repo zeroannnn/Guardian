@@ -8,7 +8,7 @@ KAGGLE_BIN="${KAGGLE_BIN:-.venv/bin/kaggle}"
 KAGGLE_CONFIG_DIR="${KAGGLE_CONFIG_DIR:-.kaggle_runtime}"
 WEIGHTS_DATASET="${WEIGHTS_DATASET:-gtcoding/guardianrack-yolo-weights}"
 WEIGHTS_DIR="vision/kaggle_upload/guardianrack-yolo-weights"
-SOURCE_DIR="${SOURCE_DIR:-vision/artifacts/yolov8n-kaggle-latest}"
+SOURCE_DIR="${SOURCE_DIR:-vision/artifacts/yolo11s-kaggle-latest}"
 LAST_PT="${LAST_PT:-$SOURCE_DIR/last.pt}"
 
 cleanup() {
