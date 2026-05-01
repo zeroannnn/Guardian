@@ -30,4 +30,6 @@ backend/app/static_uploads/*
 ## pi config
 pi-client/config*.json
 !pi-client/*.example.json
-
+## pi sample captures
+pi-client/sample_images/capture_*.jpg
+pi-client/capture_and_sync.env

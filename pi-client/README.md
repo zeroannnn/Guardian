@@ -206,6 +206,98 @@ python simulate_event.py \
 - CLI 參數會覆蓋 config 內的同名欄位
 - `--event` 仍然必填，因為它代表這次要送出的事件種類
 
+## 真 Camera 拍照與同步
+
+如果你已經有 Raspberry Pi Camera Module V2，而且 Pi 到本機的 SSH key 已經設定好，可以用 `capture_and_sync.sh` 自動完成：
+
+1. 在 Pi 上拍一張 JPEG
+2. 透過 `rsync` over SSH 傳回你的本機
+3. 存到 repo 的 `pi-client/sample_images/`
+
+
+不要把某個人的 `MAC_USER`、`MAC_HOST`、`MAC_DIR` 寫死在腳本裡。現在的做法是：
+
+- 腳本本身只放通用邏輯
+- 每個人自己在 Pi 上準備一份 `capture_and_sync.env`
+- 組員只要改自己的 SSH 目標資訊，就能重用同一支腳本
+
+範例設定檔：`pi-client/capture_and_sync.example.env`
+
+建議流程：
+
+1. 先在本機 repo 維護這兩個檔案：
+   - `pi-client/capture_and_sync.sh`
+   - `pi-client/capture_and_sync.example.env`
+2. 再把它們傳到 Raspberry Pi，因為真正執行拍照與同步的是 Pi 端腳本。
+
+例如從本機傳到 Pi：
+
+```bash
+scp pi-client/capture_and_sync.sh pi@<pi-ip>:/home/pi/pi-client/
+scp pi-client/capture_and_sync.example.env pi@<pi-ip>:/home/pi/pi-client/
+```
+
+如果你的 Pi 帳號不是 `pi`，就改成自己的 Pi 使用者名稱。
+
+```bash
+cp pi-client/capture_and_sync.example.env pi-client/capture_and_sync.env
+```
+
+然後在 Pi 上填自己的值：
+
+```bash
+SYNC_TARGET_USER=your-local-username
+SYNC_TARGET_HOST=your-local-ip-or-ssh-alias
+SYNC_TARGET_DIR=/absolute/path/to/Guardian-Rack/pi-client/sample_images
+```
+
+如果需要指定 SSH key，也可以再補：
+
+```bash
+SYNC_SSH_KEY=/home/guardian/.ssh/id_ed25519
+```
+
+### 在 Pi 上怎麼跑
+
+如果 `capture_and_sync.env` 已經準備好，最簡單就是：
+
+```bash
+cd pi-client
+chmod +x capture_and_sync.sh
+./capture_and_sync.sh
+```
+
+也可以臨時用參數覆蓋：
+
+```bash
+./capture_and_sync.sh \
+  --target-user alice \
+  --target-host 192.168.1.50 \
+  --target-dir /Users/alice/Guardian-Rack/pi-client/sample_images
+```
+
+### 這支腳本做了什麼
+
+- 用 `rpicam-still` 拍一張 JPG
+- 預設存到 Pi 的 `/home/guardian/captures`
+- 用 `rsync` 傳回本機 `sample_images/`
+- 自動用時間戳命名，例如 `capture_20260501_084016.jpg`
+
+### 本機拿到圖之後怎麼測
+
+拿到同步回來的圖片後，就可以直接拿來餵 simulator：
+
+```bash
+python simulate_event.py \
+  --config pi-client/config.local.example.json \
+  --event object_added \
+  --umbrella-id <umbrella_id> \
+  --zone B \
+  --image sample_images/capture_20260501_084016.jpg
+```
+
+這樣你就能把「真 Pi 拍到的圖」接回現在的 MQTT event flow，而不需要立刻把 camera capture 邏輯直接塞進 `simulate_event.py`。
+
 ## AWS IoT Core 驗證流程
 
 以下是目前已驗證成功的最小 AWS 實測流程：
@@ -301,6 +393,8 @@ Payload:
 - `config.aws.example.json`: AWS IoT Core 設定範例。
 - `requirements.txt`: 目前包含 `paho-mqtt`。
 - `sample_images/README.md`: 說明 demo image 應該放哪裡。
+- `capture_and_sync.sh`: 在 Pi 上拍照並同步回本機。
+- `capture_and_sync.example.env`: 給組員複製後填自己的同步設定。
 
 ## Pi 同學要做什麼
 
@@ -383,7 +477,7 @@ Frontend 從 backend API 讀狀態
 
 ## 已知限制
 
-- 這只是 simulator，還沒有接真 camera。
+- `simulate_event.py` 仍然是 simulator；真 camera capture 目前透過 `capture_and_sync.sh` 先獨立完成。
 - 不會自動辨識 umbrella id。
 - 還沒有完整的 offline queue；目前先依賴 MQTT QoS 與 broker reconnect。
 - 不再直接 HTTP POST；現在改成 MQTT publish。
