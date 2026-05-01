@@ -10,5 +10,6 @@
   "topic_prefix": "guardianrack/pi",
   "cert_path": "/absolute/path/to/device.pem.crt",
   "key_path": "/absolute/path/to/private.pem.key",
-  "ca_path": "/absolute/path/to/AmazonRootCA1.pem"
+  "ca_path": "/absolute/path/to/AmazonRootCA1.pem",
+  "image_mode": "auto"
 }

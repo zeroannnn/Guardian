@@ -7,5 +7,6 @@
   "keepalive": 60,
   "default_qos": 1,
   "heartbeat_interval": 60,
-  "topic_prefix": "guardianrack/pi"
+  "topic_prefix": "guardianrack/pi",
+  "image_mode": "auto"
 }

@@ -119,10 +119,10 @@ guardianrack/pi/{node_id}/ack
   "zone": "B",
   "image": {
     "filename": "event_2026-04-30_12-34-56.jpg",
+    "content_type": "image/jpeg",
     "size_bytes": 65536,
-    "base64_chunk": "iVBORw0KGgoAAAANSUhEUgAAA...",
-    "chunk_index": 0,
-    "total_chunks": 1
+    "transfer_mode": "inline_base64",
+    "base64": "iVBORw0KGgoAAAANSUhEUgAAA..."
   },
   "metadata": {
     "confidence": 0.95,
@@ -135,8 +135,18 @@ guardianrack/pi/{node_id}/ack
 #### 備註
 
 - `event_id` 由 Pi 端產生 UUID，用來支援冪等處理
-- 若圖片過大，超過 MQTT payload 限制，切 chunk 或改用 S3 pre-signed URL
+- 若圖片過大，`simulate_event.py` 在 `image_mode=auto` 時會自動改成 `transfer_mode=metadata_only`；正式環境再進一步改成 S3 pre-signed URL
 - `metadata` 可放模型信心分數、顏色、偵測模型版本等擴充資訊
+
+#### 已驗證結果
+
+目前已實測成功以下情境：
+
+- 使用 Raspberry Pi Camera Module V2 拍攝真實 JPEG
+- 透過 `capture_and_sync.sh` 把圖片同步回本機 repo
+- 用 `simulate_event.py` 把這張真圖發布到 AWS IoT Core
+- 圖片大小為 `181250 bytes` 時，payload 會自動改成 `transfer_mode=metadata_only`
+- AWS IoT Core MQTT test client 可成功看到這筆 `guardianrack/pi/ground_guardian/events` 訊息
 
 ---
 

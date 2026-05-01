@@ -137,7 +137,7 @@ Examples:
 - `session_id`: optional
 - `zone`: optional，例如 `A`、`B`、`C`
 - `metadata`: optional JSON object
-- `image`: optional object；測試可放 base64，正式環境建議改成 S3 URL 或 pre-signed upload flow
+- `image`: optional object；目前可用 `transfer_mode=inline_base64` 或 `transfer_mode=metadata_only`，正式環境建議改成 S3 URL 或 pre-signed upload flow
 
 Supported `event_type`:
 
@@ -162,11 +162,19 @@ Payload example:
   },
   "image": {
     "filename": "event.jpg",
+    "content_type": "image/jpeg",
     "size_bytes": 65536,
+    "transfer_mode": "inline_base64",
     "base64": "..."
   }
 }
 ```
+
+### 實測備註
+
+- 小圖可使用 `transfer_mode=inline_base64`
+- 真 camera 大圖在目前過渡版本中會使用 `transfer_mode=metadata_only`
+- `metadata_only` 代表 event 只攜帶圖片描述資訊，不直接攜帶 binary 內容
 
 ### Consumer responsibility
 

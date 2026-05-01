@@ -19,8 +19,7 @@ MQTT 是一種輕量級的訊息傳遞協定，適合裝置端、感測器、edg
 
 ### 這個版本的限制
 
-- 圖片會先轉成 base64 放進 payload，所以只適合小圖片或測試用途
-- 正式環境通常會改成「圖片上傳到 S3，MQTT 只送 metadata 與圖片 URL」
+- 預設 `image_mode=auto`：小圖片會 inline 成 base64，大圖片會自動降成 metadata-only，避免 MQTT payload 直接失敗
 - 目前還沒有完整的本地 offline queue，主要依賴 MQTT QoS 與 broker reconnect
 
 ## 這份程式在做什麼
@@ -28,7 +27,7 @@ MQTT 是一種輕量級的訊息傳遞協定，適合裝置端、感測器、edg
 - 模擬 Ground Guardian Pi node。
 - 模擬 Exit Guardian Pi node。
 - 送出 `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
-- 可選擇帶圖片，圖片會在 MQTT payload 裡轉成 base64。
+- 可選擇帶圖片；小圖會 inline 成 base64，大圖則可改成或自動降成 metadata-only。
 - 連線成功後會先訂閱 `ack` 與 `control` topics，並印出收到的訊息。
 - 收到 `config` 時會更新本地 in-memory 設定並印出最新狀態。
 - 收到 `restart` 時會執行安全的模擬重啟流程，方便測試裝置控制面。
@@ -153,6 +152,7 @@ python simulate_event.py \
 - `--qos`：建議事件用 `1`
 - `--metadata`：JSON object 字串，例如 `'{"confidence": 0.91}'`
 - `--config`：本地 Pi 設定檔路徑，JSON 格式
+- `--image-mode`：`auto`、`base64`、`metadata-only`；預設 `auto`
 - `--heartbeat-interval`：裝置設定中的 heartbeat interval 秒數
 - `--stay-connected`：publish 完仍保持 MQTT 連線，直到你按 `Ctrl+C`
 
@@ -184,6 +184,7 @@ python simulate_event.py \
   "keepalive": 60,
   "default_qos": 1,
   "heartbeat_interval": 60,
+  "image_mode": "auto",
   "topic_prefix": "guardianrack/pi",
   "cert_path": "/absolute/path/to/device.pem.crt",
   "key_path": "/absolute/path/to/private.pem.key",
@@ -296,7 +297,29 @@ python simulate_event.py \
   --image sample_images/capture_20260501_084016.jpg
 ```
 
+如果這張真圖太大，不適合 inline base64，可以明確指定：
+
+```bash
+python simulate_event.py \
+  --config pi-client/config.local.example.json \
+  --event object_added \
+  --umbrella-id <umbrella_id> \
+  --zone B \
+  --image sample_images/capture_20260501_084016.jpg \
+  --image-mode metadata-only
+```
+
 這樣你就能把「真 Pi 拍到的圖」接回現在的 MQTT event flow，而不需要立刻把 camera capture 邏輯直接塞進 `simulate_event.py`。
+
+### 目前已驗證成功的真圖流程
+
+目前已經用 Raspberry Pi Camera Module V2 實測成功：
+
+1. Pi 端用 `capture_and_sync.sh` 拍一張真實 JPEG
+2. 透過 SSH / `rsync` 把圖片同步回本機 `pi-client/sample_images/`
+3. 用 `simulate_event.py` 讀取這張真圖並發送 `object_added` 事件
+4. 當圖片超過 64 KB 時，`image_mode=auto` 會自動改成 `transfer_mode=metadata_only`
+5. AWS IoT Core MQTT test client 可以成功收到這筆 event payload
 
 ## AWS IoT Core 驗證流程
 
@@ -473,7 +496,7 @@ Frontend 從 backend API 讀狀態
 - `event_type` 目前只支援：
   `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
 - `metadata` 要是 JSON object 字串，例如 `'{"confidence": 0.91}'`。
-- `image` 在 MQTT 版中會被轉成 base64，正式環境建議改成 S3 URL 或分段傳輸。
+- `image` 目前支援 `transfer_mode=inline_base64` 與 `transfer_mode=metadata_only`；正式環境建議改成 S3 URL。
 
 ## 已知限制
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import mimetypes
 import os
 import ssl
 import time
@@ -89,6 +90,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--metadata", help="JSON object string with extra event metadata")
     parser.add_argument("--image", help="Path to image file to upload")
     parser.add_argument(
+        "--image-mode",
+        choices=["auto", "base64", "metadata-only"],
+        default=config_value(config, "image_mode", "auto"),
+        help="How to include image data. auto inlines small images as base64 and falls back to metadata-only for large files.",
+    )
+    parser.add_argument(
         "--cert",
         default=config_value(config, "cert_path", os.getenv("AWS_IOT_CERT_PATH")),
         help="Device certificate PEM path",
@@ -171,20 +178,44 @@ def parse_metadata(args: argparse.Namespace) -> dict[str, Any] | None:
     return parsed
 
 
-def encode_image(image_path: Path) -> dict[str, Any]:
-    image_bytes = image_path.read_bytes()
-    if len(image_bytes) > MAX_IMAGE_BYTES:
-        raise SystemExit(
-            f"Image is too large for MQTT payload ({len(image_bytes)} bytes > {MAX_IMAGE_BYTES} bytes). "
-            "Use a smaller image or switch to S3 pre-signed upload for production."
-        )
+def detect_content_type(image_path: Path) -> str:
+    guessed, _ = mimetypes.guess_type(image_path.name)
+    return guessed or "application/octet-stream"
 
+
+def build_image_metadata(image_path: Path, image_bytes: bytes) -> dict[str, Any]:
     return {
         "filename": image_path.name,
-        "content_type": "image/jpeg",
+        "content_type": detect_content_type(image_path),
         "size_bytes": len(image_bytes),
-        "base64": base64.b64encode(image_bytes).decode("ascii"),
     }
+
+
+def encode_image(image_path: Path, image_mode: str) -> dict[str, Any]:
+    image_bytes = image_path.read_bytes()
+    image = build_image_metadata(image_path, image_bytes)
+
+    if image_mode == "metadata-only":
+        image["transfer_mode"] = "metadata_only"
+        return image
+
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        if image_mode == "base64":
+            raise SystemExit(
+                f"Image is too large for inline base64 MQTT payload ({len(image_bytes)} bytes > {MAX_IMAGE_BYTES} bytes). "
+                "Use --image-mode metadata-only, lower the capture resolution, or switch to S3 pre-signed upload for production."
+            )
+
+        print(
+            f"Image is too large for inline base64 MQTT payload ({len(image_bytes)} bytes > {MAX_IMAGE_BYTES} bytes). "
+            "Falling back to metadata-only because --image-mode=auto."
+        )
+        image["transfer_mode"] = "metadata_only"
+        return image
+
+    image["transfer_mode"] = "inline_base64"
+    image["base64"] = base64.b64encode(image_bytes).decode("ascii")
+    return image
 
 
 def build_payload(args: argparse.Namespace, image_path: Path | None) -> dict[str, Any]:
@@ -209,7 +240,7 @@ def build_payload(args: argparse.Namespace, image_path: Path | None) -> dict[str
         payload["metadata"] = metadata
 
     if image_path:
-        payload["image"] = encode_image(image_path)
+        payload["image"] = encode_image(image_path, args.image_mode)
 
     return payload
 
@@ -243,6 +274,7 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
             "keepalive": args.keepalive,
             "default_qos": args.qos,
             "heartbeat_interval": args.heartbeat_interval,
+            "image_mode": args.image_mode,
             "topic_prefix": args.topic_prefix,
             "cert_path": args.cert,
             "key_path": args.key,
