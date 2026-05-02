@@ -1,0 +1,70 @@
+Chi-Note
+
+
+Task
+- API / state machine: session、umbrella、Pi event、missing report 的狀態轉換要更嚴謹。  /undo: missing report
+- Cloud storage: 把 local upload 換成 S3，處理 public URL 或 signed URL。 V
+- Database: RDS、migration、index、資料清理策略。 
+- Security: dashboard 存取控制、Pi node token、基本 abuse prevention。 
+- Notification: 從 log mock 換成 SNS、LINE Bot、email 或其他通知方式。V
+- Reliability: health check、structured logs、error traces、部署設定。 V
+
+
+
+1. Session email and user name add
+2. pairing : adjust the find_event_umbrella. MQTT, 
+3. event added different conditions
+4. event=="removed" SES mail
+
+#空字串問題
+
+-----------
+檔案名稱,在此專案中的具體意義與行為
+
+main.py,總調度室。定義 API 路由：
+1. POST /session：建立臨時使用者。
+2. POST /camera/event：接收 Pi 的 object_added 訊號。
+3. GET /dashboard：回傳總結數據。
+
+models.py,帳本結構。定義資料表欄位：
+1. Umbrella：包含 protection_level (Basic/Enhanced) 與 status。
+2. PiEvent：儲存 object_id 與動作類型。
+
+database.py,資料庫橋樑。負責將所有紀錄寫入 PostgreSQL。
+storage.py,檔案櫃。處理手機上傳的「雨傘近照」與 Pi 拍到的「事件快照」，存入 static_uploads/。
+vision_adapter.py,邏輯判定位。當接收到 object_added 時，比對這個事件與最近的 Session，判定這把傘是誰的。
+config.py,參數管理。存放 PostgreSQL 的連線字串與圖片儲存路徑。
+
+
+-----------
+
+1. 啟動階段 (User Session)
+行為：使用者在手機輸入 Gmail 並上傳雨傘照片。
+流程：main.py 接收請求 ⮕ 調用 storage.py 存圖 ⮕ 調用 database.py 在 Umbrella 表建立一筆狀態為 Pending (待綁定) 的紀錄。
+
+2. 觸發階段 (Pi Event)
+行為：Pi Camera 偵測到有東西放入，發送 object_added 事件。
+流程：main.py 接收事件 ⮕ 調用 vision_adapter.py 進行邏輯判定 ⮕ 尋找最近一筆 Pending 的雨傘紀錄。
+
+3. 狀態更新 (State Update)
+行為：系統確認這把傘就是剛才那位使用者的。
+流程：main.py 指令 database.py 將該雨傘狀態改為 Protected ⮕ 記錄在 PiEvent 檔案中。
+
+4. 監控與通知 (Monitoring)
+行為：若 Pi 傳來 object_removed 或時間超過 24 小時。
+流程：背景任務掃描資料庫 ⮕ 觸發 Gmail 通知使用者。
+
+
+-----------
+docker compose up --build #重新構建並啟動 (Rebuild)
+docker compose restart
+
+docker compose stop
+docker compose down
+docker compose down -v    #把資料庫的硬碟空間也一起刪掉。下次 up 的時候，就會是一個全新、乾淨的資料庫
+
+
+
+
+
+
