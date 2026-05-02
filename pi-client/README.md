@@ -1,8 +1,8 @@
 # Pi Client 說明
 
-這個資料夾目前是 Raspberry Pi camera node 的模擬器。它用 Python script 透過 MQTT 發送事件到 AWS IoT Core，讓團隊可以在沒有真 Pi camera 的情況下測試 event flow。
+這個資料夾目前提供 GuardianRack 的 Pi client v1：它可以作為本機 debug client，也可以作為直接連到 AWS IoT Core 的 Pi-side MQTT client。
 
-完整成果中，這裡應該演進成 Pi node reference client：真實 camera capture、edge-side event detection、image upload、node heartbeat 都可以從這份 script 擴充。
+目前重點是把 topic、payload、憑證、control topic、真圖 publish 與 `stay-connected` 下行通路打通。持續主動偵測雨傘事件仍是後續擴充方向，不是這個 v1 文件要宣稱已完成的能力。
 
 ## MQTT 版是什麼
 
@@ -24,9 +24,9 @@ MQTT 是一種輕量級的訊息傳遞協定，適合裝置端、感測器、edg
 
 ## 這份程式在做什麼
 
-- 模擬 Ground Guardian Pi node。
-- 模擬 Exit Guardian Pi node。
-- 送出 `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
+- 模擬或承載 Ground Guardian / Exit Guardian Pi node 的 MQTT client 行為。
+- 可以手動送出 `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
+- 可作為 command-triggered flow 的 Pi 端執行 client，而不是宣稱已具備持續主動偵測能力。
 - 可選擇帶圖片；小圖會 inline 成 base64，大圖則可改成或自動降成 metadata-only。
 - 連線成功後會先訂閱 `ack` 與 `control` topics，包含 `config`、`capture`、`restart`，並印出收到的訊息。
 - 收到 `config` 時會更新本地 in-memory 設定並印出最新狀態。
@@ -410,6 +410,35 @@ Payload:
 - `capture`：第一版先驗證 command payload，並印出 capture / publish 意圖，不直接執行腳本
 - `restart`：執行模擬重啟流程並保留 MQTT 連線，方便測試
 
+## 目前 v1 workflow
+
+目前文件採用的 v1 流程是 command-triggered flow：
+
+```text
+Frontend
+  -> Backend
+  -> AWS IoT Core control topic
+  -> Pi client（以 --stay-connected 持續在線並訂閱 control topics）
+  -> Pi 執行拍照 / publish
+  -> AWS IoT Core event topic
+  -> Backend consumer / Lambda
+  -> Frontend 透過 backend API 讀結果
+```
+
+這代表：
+
+- `guardianrack/control/{node_id}/capture` 是 backend -> Pi 的控制面。
+- `guardianrack/pi/{node_id}/events` 是 Pi -> backend 的事件回報面。
+- `--stay-connected` 的角色是讓 Pi client 在 publish 後持續在線，以便接收 `config`、`capture`、`restart` 等下行命令。
+
+另外，Pi 端目前已驗證可直接走：
+
+```text
+Pi -> AWS IoT Core
+```
+
+也就是不必先把圖片傳回 Mac 再送 MQTT。repo 的 `capture_and_sync.sh` 保留作為開發、收圖、人工檢查與 dataset collection 用的輔助流程。
+
 ## 重要檔案
 
 - `simulate_event.py`: Pi event simulator。
@@ -485,7 +514,7 @@ Frontend 從 backend API 讀狀態
 ## 從目前 codebase 到完整成果的 Pi / AIoT loading
 
 - Camera capture: 接真 Raspberry Pi camera，穩定存圖或取 frame。
-- Edge event detection: 從手動 simulator 變成自動判斷 object added / removed。
+- Edge event detection: 從目前的 command-triggered / 手動 event publish，演進成自動判斷 object added / removed。
 - Node reliability: heartbeat、retry、網路中斷處理、錯誤紀錄。
 - Field calibration: camera angle、lighting、雨天環境、傘堆遮擋。
 - Backend integration: 穩定發布 MQTT events，讓 AWS IoT Rules Engine 轉送到 Lambda 或其他後端服務。
@@ -512,4 +541,6 @@ Frontend 從 backend API 讀狀態
 ```bash
 python simulate_event.py --help
 python simulate_event.py --broker localhost --port 1883 --node ground_guardian --event heartbeat
+# 測試連線是否成功
+python simulate_event.py --config config.aws.json --event heartbeat --stay-connected
 ```

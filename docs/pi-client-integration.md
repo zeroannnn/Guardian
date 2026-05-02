@@ -40,23 +40,23 @@ AWS IoT Core
 
 ### Meesage stream
 
-#### 情境 1：雨傘被放入
+#### 情境 1：v1 command-triggered capture / publish
 
 ```text
-1. Pi 相機偵測到雨傘
-2. Pi 將事件發布到 topic：guardianrack/pi/{node_id}/events
-   payload 內含 event_type、umbrella_id、image 等欄位
-3. AWS IoT Core 收到訊息，並透過 mTLS 驗證
-4. IoT Rules Engine 觸發規則：
+1. Frontend 建立任務，交由 backend 建立 umbrella / session 狀態
+2. Backend 發布 control message 到：guardianrack/control/{node_id}/capture
+3. Pi client 以 --stay-connected 維持 MQTT 連線並收到 capture command
+4. Pi 執行拍照 / publish 流程，將事件發布到：guardianrack/pi/{node_id}/events
+   payload 內含 event_type、umbrella_id、session_id、image 等欄位
+5. AWS IoT Core 收到訊息，並透過 mTLS 驗證
+6. IoT Rules Engine 觸發規則：
    SELECT * FROM 'guardianrack/pi/+/events'
-   WHERE event_type = 'object_added'
-5. 規則呼叫 Lambda，或轉送到 DynamoDB / SQS
-6. Lambda 處理：
+7. 規則呼叫 Lambda，或轉送到 DynamoDB / SQS
+8. Lambda / consumer 處理：
    - 驗證事件格式與 umbrella_id
-   - 上傳圖片到 S3
-   - 更新 DynamoDB 內的雨傘狀態
-   - 視需要回傳狀態給 Pi
-7. CloudWatch 記錄 log 與 metric
+   - 依 image.transfer_mode 決定圖片處理方式
+   - 更新資料庫內的雨傘狀態
+9. Frontend 再透過 backend API 讀取最新結果
 ```
 
 #### 情境 2：網路中斷
@@ -105,8 +105,7 @@ guardianrack/pi/{node_id}/ack
 | `guardianrack/control/{node_id}/restart` | `{ force: true }` | 1 | 重新啟動裝置 |
 | `guardianrack/pi/{node_id}/ack` | `{ event_id, status, message }` | 1 | 回傳事件處理結果 |
 
-目前 `simulate_event.py` 在成功連線後會自動訂閱以上四個 topic，並把收到的訊息印到 stdout，方便驗證裝置是否有成功接到雲端回覆或控制命令。`capture` topic 目前只會驗證 payload 並印出 capture 意圖，不直接執行腳本。
-
+目前 `simulate_event.py` 在成功連線後會自動訂閱以上四個 topic，並把收到的訊息印到 stdout，方便驗證裝置是否有成功接到雲端回覆或控制命令。`capture` topic 目前只會驗證 payload 並印出 capture 意圖。若要讓裝置持續接收這些命令，Pi client 需要以 `--stay-connected` 持續保持 MQTT 連線。
 ### 事件 payload 範例：object_added
 
 ```json
@@ -145,8 +144,8 @@ guardianrack/pi/{node_id}/ack
 
 - 使用 Raspberry Pi Camera Module V2 拍攝真實 JPEG
 - 透過 `capture_and_sync.sh` 把圖片同步回本機 repo
-- 用 `simulate_event.py` 把這張真圖發布到 AWS IoT Core
-- 圖片大小為 `181250 bytes` 時，payload 會自動改成 `transfer_mode=metadata_only`
+- 用 `simulate_event.py` 把這張真圖直接發布到 AWS IoT Core，不需要先經過 Mac 中轉 MQTT
+- 圖片大小大於 `65536 bytes` 時，payload 會自動改成 `transfer_mode=metadata_only`
 - AWS IoT Core MQTT test client 可成功看到這筆 `guardianrack/pi/ground_guardian/events` 訊息
 
 ---
@@ -188,32 +187,32 @@ guardianrack/pi/{node_id}/ack
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["iot:Connect"],
+      "Action": "iot:Connect",
+      "Resource": "arn:aws:iot:us-east-1:563812639768:client/${iot:Connection.Thing.ThingName}"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iot:Publish",
+      "Resource": "arn:aws:iot:us-east-1:563812639768:topic/guardianrack/pi/${iot:Connection.Thing.ThingName}/events"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iot:Subscribe",
       "Resource": [
-        "arn:aws:iot:us-east-1:123456789:client/${iot:Connection.Thing.ThingName}"
+        "arn:aws:iot:us-east-1:563812639768:topicfilter/guardianrack/pi/${iot:Connection.Thing.ThingName}/ack",
+        "arn:aws:iot:us-east-1:563812639768:topicfilter/guardianrack/control/${iot:Connection.Thing.ThingName}/config",
+        "arn:aws:iot:us-east-1:563812639768:topicfilter/guardianrack/control/${iot:Connection.Thing.ThingName}/capture",
+        "arn:aws:iot:us-east-1:563812639768:topicfilter/guardianrack/control/${iot:Connection.Thing.ThingName}/restart"
       ]
     },
     {
       "Effect": "Allow",
-      "Action": ["iot:Publish"],
+      "Action": "iot:Receive",
       "Resource": [
-        "arn:aws:iot:us-east-1:123456789:topic/guardianrack/pi/${iot:Connection.Thing.ThingName}/*"
-      ]
-    },
-    {
-      "Effect": "Allow",
-      "Action": ["iot:Subscribe"],
-      "Resource": [
-        "arn:aws:iot:us-east-1:123456789:topicfilter/guardianrack/control/${iot:Connection.Thing.ThingName}/*",
-        "arn:aws:iot:us-east-1:123456789:topicfilter/guardianrack/pi/${iot:Connection.Thing.ThingName}/ack"
-      ]
-    },
-    {
-      "Effect": "Allow",
-      "Action": ["iot:Receive"],
-      "Resource": [
-        "arn:aws:iot:us-east-1:123456789:topic/guardianrack/control/${iot:Connection.Thing.ThingName}/*",
-        "arn:aws:iot:us-east-1:123456789:topic/guardianrack/pi/${iot:Connection.Thing.ThingName}/ack"
+        "arn:aws:iot:us-east-1:563812639768:topic/guardianrack/pi/${iot:Connection.Thing.ThingName}/ack",
+        "arn:aws:iot:us-east-1:563812639768:topic/guardianrack/control/${iot:Connection.Thing.ThingName}/config",
+        "arn:aws:iot:us-east-1:563812639768:topic/guardianrack/control/${iot:Connection.Thing.ThingName}/capture",
+        "arn:aws:iot:us-east-1:563812639768:topic/guardianrack/control/${iot:Connection.Thing.ThingName}/restart"
       ]
     }
   ]
@@ -222,7 +221,7 @@ guardianrack/pi/{node_id}/ack
 
 ### 3. 傳輸加密
 
-- 使用 **TLS 1.2** 或 **TLS 1.3**
+- 使用 **TLS 1.2** 或 **TLS 1.3** (要求安全的 TLS client 模式，取決於 Python / OpenSSL 版本以及 AWS IoT Core 當下支援以及協商結果)
 - 使用 **mutual authentication**
 - 不允許 plaintext MQTT
 
@@ -240,6 +239,15 @@ export AWS_IOT_THING_NAME="ground_guardian"
 
 正式環境不要把裝置私鑰當成一般應用程式 secret 來管理。較合理的做法是把憑證與 private key 保存在 Pi 的受保護檔案系統，或使用 secure element / TPM；Secrets Manager 留給 server-side secret。
 
+device private-key 不得提交到 Git 或透過受原始碼控制的設定檔共用。在 Raspberry Pi 上，憑證和私鑰應儲存在受保護的本機目錄中，例如：
+`/home/guardian/pi-client/certs/`
+
+確保只有運行 Pi 客戶端的用戶才能讀取私鑰：
+```=bash
+chmod 600 /home/guardian/pi-client/certs/private.pem.key
+chmod 644 /home/guardian/pi-client/certs/device.pem.crt
+chmod 644 /home/guardian/pi-client/certs/AmazonRootCA1.pem
+```
 ---
 
 ## 可靠性與 QoS
@@ -257,6 +265,7 @@ export AWS_IOT_THING_NAME="ground_guardian"
 - `object_added`、`object_removed`、`umbrella_exit`：使用 **QoS 1**
 - `heartbeat`：建議使用 **QoS 0**
 - 控制訊息與 ack：使用 **QoS 1**
+- 目前沒有支援 **QoS 2**
 
 ### Pi 端離線緩衝
 
@@ -271,7 +280,7 @@ client.publish(topic, payload, qos=1)
 # 連線恢復後，SDK 會協助重送
 ```
 
-目前 `simulate_event.py` 預設仍是送出單筆事件後結束，方便 demo 與腳本化測試；若要驗證 `ack`、`config`、`restart` 等裝置下行訊息，可加上 `--stay-connected`，讓 client 在 publish 後持續保持 MQTT 連線，直到使用者手動中斷。
+目前 `simulate_event.py` 預設仍是送出單筆事件後結束，方便 demo 與腳本化測試；若要驗證或實作 backend -> AWS IoT Core -> Pi 的 control flow，可加上 `--stay-connected`，讓 client 在 publish 後持續保持 MQTT 連線，直到使用者手動中斷。這個 stay-connected 狀態目前代表 Pi 是一個持續在線的 control/event client，並不等於已完成持續主動偵測。
 
 ### 重試策略
 
@@ -402,14 +411,15 @@ aws iot set-v2-logging-options \
 目前 GuardianRack 已完成以下 AWS IoT Core 真實驗證：
 
 1. 以 X.509 certificate、private key、Amazon Root CA 1 連上 `iot:Data-ATS` endpoint
-2. 從 Pi client publish `guardianrack/pi/ground_guardian/events`
+2. 從 Pi client publish `guardianrack/pi/<node_id>/events`
 3. 從 AWS IoT Core MQTT test client 發送：
-   - `guardianrack/pi/ground_guardian/ack`
-   - `guardianrack/control/ground_guardian/config`
-   - `guardianrack/control/ground_guardian/restart`
-4. Pi client 可成功收到以上三種下行訊息
+   - `guardianrack/pi/<node_id>/ack`
+   - `guardianrack/control/<node_id>/config`
+   - `guardianrack/control/<node_id>/capture`
+   - `guardianrack/control/<node_id>/restart`
+4. Pi client 可成功收到以上 control / ack 下行訊息
 
-這代表目前已驗證成功的能力包含：
+也就是能力包含：
 
 - AWS IoT Core mTLS 連線
 - Pi -> AWS event publish

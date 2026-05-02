@@ -198,6 +198,22 @@ Pi 端目前已實作並訂閱以下 control topics：
 
 目前 Pi client 只會驗證並印出這筆 command，不直接執行 capture script。為了先讓 backend 與 Pi 對齊 control contract。
 
+### v1 Workflow
+
+目前 v1 採用 command-triggered 流程：
+
+```text
+Frontend -> Backend -> AWS IoT Core control topic -> Pi
+Pi -> AWS IoT Core event topic -> Backend consumer -> Frontend
+```
+
+補充：
+
+- `capture` / `config` / `restart` 屬於 backend -> Pi 的 control plane。
+- `guardianrack/pi/{node_id}/events` 屬於 Pi -> backend 的 event/data plane。
+- Pi 端需要以 `--stay-connected` 維持 MQTT 連線，才能持續接收 control topic。
+- 目前完成的是 command-triggered capture / publish 與直接 `Pi -> AWS IoT Core` 通路。
+
 ### Consumer responsibility
 
 - AWS IoT Core 透過 rule 將事件轉送到 Lambda 或其他 consumer。
