@@ -176,6 +176,28 @@ Payload example:
 - 真 camera 大圖在目前過渡版本中會使用 `transfer_mode=metadata_only`
 - `metadata_only` 代表 event 只攜帶圖片描述資訊，不直接攜帶 binary 內容
 
+### Control Topic Draft
+
+Pi 端目前已實作並訂閱以下 control topics：
+
+- `guardianrack/control/{node_id}/config`
+- `guardianrack/control/{node_id}/capture`
+- `guardianrack/control/{node_id}/restart`
+
+`capture` topic 第一版 payload：
+
+```json
+{
+  "event_type": "object_added",
+  "umbrella_id": "umbrella-id",
+  "session_id": "session-id",
+  "zone": "B",
+  "image_mode": "auto"
+}
+```
+
+目前 Pi client 只會驗證並印出這筆 command，不直接執行 capture script。為了先讓 backend 與 Pi 對齊 control contract。
+
 ### Consumer responsibility
 
 - AWS IoT Core 透過 rule 將事件轉送到 Lambda 或其他 consumer。

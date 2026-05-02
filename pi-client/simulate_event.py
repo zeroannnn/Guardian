@@ -162,6 +162,7 @@ def build_topics(args: argparse.Namespace) -> dict[str, str]:
         "event": f"{pi_prefix}/{node_id}/events",
         "ack": f"{pi_prefix}/{node_id}/ack",
         "config": f"{control_prefix}/{node_id}/config",
+        "capture": f"{control_prefix}/{node_id}/capture",
         "restart": f"{control_prefix}/{node_id}/restart",
     }
 
@@ -260,6 +261,34 @@ def handle_restart_message(state: dict[str, Any], payload: dict[str, Any]) -> No
     print("Restart simulation complete. MQTT client remains connected for testing.")
 
 
+def handle_capture_message(state: dict[str, Any], payload: dict[str, Any]) -> None:
+    event_type = payload.get("event_type")
+    if event_type not in {"object_added", "object_removed", "umbrella_exit", "heartbeat"}:
+        print(
+            "Invalid capture command payload. "
+            "Expected event_type to be one of object_added, object_removed, umbrella_exit, heartbeat."
+        )
+        return
+
+    state["last_capture_command"] = payload
+    print("Received capture command.")
+    print("First version only validates and records this command; it does not execute capture_and_publish.sh yet.")
+    print("Capture intent summary:")
+    print(
+        json.dumps(
+            {
+                "event_type": event_type,
+                "umbrella_id": payload.get("umbrella_id"),
+                "session_id": payload.get("session_id"),
+                "zone": payload.get("zone"),
+                "image_mode": payload.get("image_mode", state["config"].get("image_mode")),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+
+
 def create_client(args: argparse.Namespace) -> mqtt.Client:
     client = mqtt.Client(client_id=args.client_id, protocol=mqtt.MQTTv311)
     client.reconnect_delay_set(min_delay=1, max_delay=32)
@@ -280,13 +309,14 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
             "key_path": args.key,
             "ca_path": args.ca,
         },
+        "last_capture_command": None,
         "restart_count": 0,
     }
 
     def on_connect(client: mqtt.Client, userdata: object, flags: dict[str, Any], rc: int) -> None:
         if rc == 0:
             print(f"Connected to MQTT broker: {args.broker}:{args.port}")
-            for topic in (topics["ack"], topics["config"], topics["restart"]):
+            for topic in (topics["ack"], topics["config"], topics["capture"], topics["restart"]):
                 client.subscribe(topic, qos=1)
         else:
             raise SystemExit(f"MQTT connection failed with code {rc}")
@@ -315,6 +345,8 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
             print(json.dumps(parsed, indent=2, ensure_ascii=False))
             if message.topic == topics["config"] and isinstance(parsed, dict):
                 handle_config_message(state, parsed)
+            elif message.topic == topics["capture"] and isinstance(parsed, dict):
+                handle_capture_message(state, parsed)
             elif message.topic == topics["restart"] and isinstance(parsed, dict):
                 handle_restart_message(state, parsed)
 

@@ -28,7 +28,7 @@ MQTT 是一種輕量級的訊息傳遞協定，適合裝置端、感測器、edg
 - 模擬 Exit Guardian Pi node。
 - 送出 `object_added`、`object_removed`、`umbrella_exit`、`heartbeat`。
 - 可選擇帶圖片；小圖會 inline 成 base64，大圖則可改成或自動降成 metadata-only。
-- 連線成功後會先訂閱 `ack` 與 `control` topics，並印出收到的訊息。
+- 連線成功後會先訂閱 `ack` 與 `control` topics，包含 `config`、`capture`、`restart`，並印出收到的訊息。
 - 收到 `config` 時會更新本地 in-memory 設定並印出最新狀態。
 - 收到 `restart` 時會執行安全的模擬重啟流程，方便測試裝置控制面。
 - 可用 `--stay-connected` 在 publish 後維持連線，方便驗證 `ack / control` 訊息。
@@ -160,6 +160,7 @@ python simulate_event.py \
 
 - `guardianrack/pi/{node_id}/ack`
 - `guardianrack/control/{node_id}/config`
+- `guardianrack/control/{node_id}/capture`
 - `guardianrack/control/{node_id}/restart`
 
 ## 本地設定檔
@@ -406,6 +407,7 @@ Payload:
 
 - `ack`：印出雲端處理結果
 - `config`：更新本地 in-memory 設定並印出最新 config
+- `capture`：第一版先驗證 command payload，並印出 capture / publish 意圖，不直接執行腳本
 - `restart`：執行模擬重啟流程並保留 MQTT 連線，方便測試
 
 ## 重要檔案

@@ -101,10 +101,11 @@ guardianrack/pi/{node_id}/ack
 | Topic | Payload | QoS | 用途 |
 |-------|---------|-----|------|
 | `guardianrack/control/{node_id}/config` | 設定 JSON | 1 | 遠端更新設定 |
+| `guardianrack/control/{node_id}/capture` | `{ event_type, umbrella_id, session_id, zone, image_mode }` | 1 | 要求 Pi 執行 capture / publish 流程 |
 | `guardianrack/control/{node_id}/restart` | `{ force: true }` | 1 | 重新啟動裝置 |
 | `guardianrack/pi/{node_id}/ack` | `{ event_id, status, message }` | 1 | 回傳事件處理結果 |
 
-目前 `simulate_event.py` 在成功連線後會自動訂閱以上三個 topic，並把收到的訊息印到 stdout，方便驗證裝置是否有成功接到雲端回覆或控制命令。
+目前 `simulate_event.py` 在成功連線後會自動訂閱以上四個 topic，並把收到的訊息印到 stdout，方便驗證裝置是否有成功接到雲端回覆或控制命令。`capture` topic 目前只會驗證 payload 並印出 capture 意圖，不直接執行腳本。
 
 ### 事件 payload 範例：object_added
 
