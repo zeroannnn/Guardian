@@ -114,7 +114,7 @@ Dashboard:
 ## 已知限制
 
 - 目前沒有 authentication。
-- 目前沒有真正的 push notification，只會 log 訊息。
+- 目前沒有真正的 push notification，只會 log 訊息。 v
 - 目前沒有 robust umbrella detection。
 - 目前 auto-create tables 只適合 MVP，不適合正式 migration。
 - LocalStorage 不適合正式上雲，container 重啟可能遺失檔案。

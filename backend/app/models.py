@@ -3,12 +3,22 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import uuid
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import DateTime, ForeignKey, String, Text, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.types import JSON
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, DeclarativeBase
 
 from app.database import Base
+
+
+# 處理空字串
+@event.listens_for(Base, "attribute_instrument", propagate=True)
+def configure_listener(class_, key, inst):
+    @event.listens_for(inst, "set", retval=True)
+    def set_listener(target, value, oldvalue, initiator):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
 
 def new_id() -> str:
@@ -26,8 +36,13 @@ class SessionModel(Base):
     __tablename__ = "sessions"
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+
+    user_name: Mapped[str | None] = mapped_column(String, nullable=True) 
+    email: Mapped[str | None] = mapped_column(String, index=True, nullable=True) 
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     status: Mapped[str] = mapped_column(String, default="created", index=True)
     phone_photo_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     linked_umbrella_id: Mapped[str | None] = mapped_column(String, nullable=True)

@@ -10,7 +10,13 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+#AWS SES
+import boto3
+from botocore.exceptions import ClientError
+
 from app import models
+from app import schemas
+from app.vision_service import notify_pi_to_start_scan
 from app.config import get_settings
 from app.database import Base, engine, get_db
 from app.storage import storage
@@ -19,7 +25,17 @@ from app.vision_adapter import build_features
 
 settings = get_settings()
 app = FastAPI(title=settings.app_name, version="0.1.0")
-logger = logging.getLogger("guardianrack.notifications")
+
+
+logging.basicConfig(
+    level=logging.INFO, 
+    format="%(asctime)s - [%(name)s] - %(levelname)s - %(message)s"
+)
+root_logger = logging.getLogger("guardianrack")
+root_logger.setLevel(logging.INFO)
+
+logger = logging.getLogger("guardianrack.notifications.main")
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -135,6 +151,7 @@ def find_event_umbrella(db: Session, umbrella_id: str | None, session_id: str | 
         session = get_session_or_404(db, session_id)
         if session.linked_umbrella_id:
             return db.get(models.Umbrella, session.linked_umbrella_id)
+    
     return None
 
 
@@ -150,17 +167,56 @@ def sync_pi_evidence(umbrella: models.Umbrella, scene_crop_url: str | None, zone
     umbrella.features = build_features(umbrella.owner_photo_url, umbrella.scene_crop_url)
 
     if umbrella.features and "phone_pi_similarity" in umbrella.features:
-        metadata = dict(umbrella.metadata_json or {})
+        umbrella.features["phone_pi_similarity"]   
+        metadata = dict(umbrella.metadata_json or {}) 
         metadata["similarity"] = umbrella.features["phone_pi_similarity"]
         umbrella.metadata_json = metadata
 
 
-def notify_umbrella_removed(umbrella_id: str) -> None:
-    logger.info(
-        "Notification: umbrella %s appears to have been picked up. "
-        "If this was you, no action is needed. If not, report missing.",
-        umbrella_id,
+
+def notify_umbrella_removed(db: Session, umbrella_id: str) -> None:
+    session = db.query(models.SessionModel).filter(
+        models.SessionModel.linked_umbrella_id == umbrella_id,
+        models.SessionModel.status == "umbrella_registered"
+    ).order_by(models.SessionModel.created_at.desc()).first()
+
+    if not session or not session.email:
+        logger.warning(f"No user email found for umbrella {umbrella_id}, skipping notification.")
+        return
+
+    subject = "【Umbrella System】Your Umbrella has been Picked Up"
+    body = (
+        f"Hello {session.user_name},\n\n"
+        f"Your umbrella (ID: {umbrella_id}) was recently removed from the rack. "
+        "If this was you, no further action is needed.\n\n"
+        "If you did NOT perform this action, please report it as missing immediately through the app."
     )
+
+    if settings.use_aws:
+        send_email_via_ses(session.email, subject, body)
+    else:
+        logger.info(f"[Mock Email] To: {session.email} | Subject: {subject}")
+
+
+
+def send_email_via_ses(recipient: str, subject: str, body_text: str):   #Notice: Sandbox limit
+    client = boto3.client('ses', region_name=settings.AWS_REGION)
+
+    try:
+        response = client.send_email(
+            Destination={'ToAddresses': [recipient]},
+            Message={
+                'Body': {
+                    'Text': {'Charset': "UTF-8", 'Data': body_text},
+                },
+                'Subject': {'Charset': "UTF-8", 'Data': subject},
+            },
+            Source=settings.SES_SENDER_EMAIL, 
+        )
+    except ClientError as e:
+        logger.error(f"AWS SES Error: {e.response['Error']['Message']}")
+    else:
+        logger.info(f"Email sent! Message ID: {response['MessageId']}")
 
 
 def count(db: Session, stmt) -> int:
@@ -173,14 +229,20 @@ def count(db: Session, stmt) -> int:
 
 
 @app.post("/api/sessions")
-def create_session(db: Session = Depends(get_db)) -> dict:
-    session = models.SessionModel(status="created")
+def create_session(data: schemas.SessionCreate, db: Session = Depends(get_db)) -> dict:
+    session = models.SessionModel(
+        user_name=data.user_name,
+        email=data.email,
+        status="created")
+    
     db.add(session)
     db.commit()
     db.refresh(session)
 
     return {
         "id": session.id,
+        "user_name": session.user_name,
+        "email": session.email,
         "created_at": session.created_at,
         "expires_at": session.expires_at,
         "status": session.status,
@@ -250,6 +312,13 @@ def register_umbrella(session_id: str, db: Session = Depends(get_db)) -> dict:
         session.linked_umbrella_id = umbrella.id
         db.commit()
         db.refresh(umbrella)
+
+        
+        notify_pi_to_scan_success = notify_pi_to_start_scan(None, session.id)
+        if not notify_pi_to_scan_success:
+            logger.error(f"Failed to notify Pi for session {session_id}")
+            raise HTTPException(status_code=503, detail="Communication with Pi failed")
+        
 
     return {
         "umbrella_id": umbrella.id,
@@ -339,12 +408,26 @@ async def post_pi_event(
 
     message = "Event saved."
     if event_type == "object_added":
-        if umbrella:
+        if umbrella and image_url:
             sync_pi_evidence(umbrella, image_url, zone, event_timestamp)
             session = db.get(models.SessionModel, umbrella.session_id)
             if session:
-                session.status = "umbrella_registered"
-            message = "Umbrella is now visible and protected."
+                if umbrella.owner_photo_url: #Enhanced
+                    similarity = umbrella.features["phone_pi_similarity"]
+                    if similarity >= 0.5:
+                        session.status = "umbrella_registered"
+                        message = f"AI verification success (Enhanced mode, Similarity: {similarity:.2f})."
+                    else:
+                        event.umbrella_id = None
+                        umbrella = None 
+                        message = "AI verification failed. Similarity too low. Please re-position your umbrella."
+                else: #Basic
+                    session.status = "umbrella_registered"
+                    message = "Registered successfully (Basic mode, no photo comparison)."
+        elif umbrella:  #有umbrella 但pi沒有回傳照片
+            message = f"Pi did not return a photo. umbrella_id {umbrella.id}"
+            event.umbrella_id = None
+            umbrella = None
         else:
             message = "Passive object_added event saved."
     elif event_type == "object_removed":
@@ -352,7 +435,7 @@ async def post_pi_event(
             umbrella.status = "removed"
             umbrella.removed_time = event_timestamp
             umbrella.last_seen_time = event_timestamp
-            notify_umbrella_removed(umbrella.id)
+            notify_umbrella_removed(db, umbrella.id)
             message = "Umbrella marked removed."
         else:
             message = "Unclaimed pickup event saved."
