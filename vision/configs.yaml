@@ -60,7 +60,7 @@ yolo:
     input: vision/img_converted
     output: vision/runs/inference
     imgsz: 640
-    conf: 0.25
+    conf: 0.20
 
 clip:
   inference:

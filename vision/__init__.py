@@ -6,6 +6,16 @@ from vision.vision import (
     detect_frame_difference,
     extract_feature,
 )
+from vision.pipeline import (
+    Detection,
+    FrameDiff,
+    RegisterResult,
+    ScanResult,
+    ScannedUmbrella,
+    SceneTracker,
+    TrackedUmbrella,
+    UmbrellaPipeline,
+)
 
 __all__ = [
     "clip_encode",
@@ -14,4 +24,12 @@ __all__ = [
     "compare_images",
     "detect_frame_difference",
     "extract_feature",
+    "Detection",
+    "FrameDiff",
+    "RegisterResult",
+    "ScanResult",
+    "ScannedUmbrella",
+    "SceneTracker",
+    "TrackedUmbrella",
+    "UmbrellaPipeline",
 ]

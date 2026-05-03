@@ -6,8 +6,12 @@
 
 ```text
 vision/
-  vision.py                  # 輕量 API：feature、similarity、frame diff、CLIP embedding
-  configs.yaml               # 唯一訓練設定檔
+  pipeline.py                # 核心 ML：YOLO detect -> crop -> CLIP embed -> gallery match
+  adapter.py                 # 穩定 Python API：把 pipeline dataclass 轉成 JSON-safe schema
+  api_models.py              # Pydantic request/response schema，backend contract 寫在這裡
+  service.py                 # FastAPI vision service，讓 backend 用 HTTP 呼叫 heavy ML
+  vision.py                  # legacy 輕量 API：histogram、frame diff、CLIP helper
+  configs.yaml               # 本機訓練與 inference 設定
   requirements.txt           # vision + YOLO training dependencies
   clip/
     encoder.py               # CLIP image encoder，用於 Enhanced Mode matching
@@ -16,6 +20,8 @@ vision/
       inference.py           # CLIP embedding / similarity 測試
       benchmark.py           # CLIP latency benchmark
       pairwise.py            # img_converted 全部兩兩比較
+      compare_crop_clip.py   # 比較 full-image CLIP vs YOLO-crop + CLIP
+      e2e_test.py            # 走 adapter 的本機端到端 smoke test
     yolo/
       train.py               # 本機 YOLO training
       inference.py           # 本機 YOLO inference
@@ -51,6 +57,113 @@ clip_score = clip_similarity("phone.jpg", "pi_crop.jpg")
 ```
 
 `compare_images` 是輕量 histogram baseline；`clip_similarity` 是 Enhanced Mode 的 cross-view matching baseline。CLIP 可以比較手機近照與 Pi crop，但目前還沒有 fine-tune，也還沒有正式 threshold。
+
+## Vision Pipeline API
+
+目前正式整合點是 `adapter.py` / `service.py`，不是直接讓 backend import `pipeline.py`。
+
+```text
+Backend
+  ↓ HTTP or local adapter call
+vision/service.py
+  ↓
+vision/adapter.py
+  ↓
+vision/pipeline.py
+  ↓
+YOLO + CLIP
+```
+
+原則：
+
+- `pipeline.py` 保留 ML implementation details：YOLO、CLIP、PIL image、dataclass。
+- `adapter.py` 是 Python 呼叫介面，回傳 Pydantic response object / JSON-safe dict。
+- `service.py` 是 FastAPI HTTP 介面，讓 backend 可以獨立呼叫 vision service，不需要啟動時載入 Ultralytics / Torch。
+- `api_models.py` 定義 backend contract。之後欄位要改，優先改這裡和 adapter，不要讓 backend 直接依賴 pipeline dataclass。
+
+### Python Adapter
+
+本機或 backend 若選擇直接呼叫 Python adapter：
+
+```python
+from vision.adapter import identify_image, register_image, scan_image
+
+reg = register_image("uploads/phone_photos/user_a.jpg")
+gallery = {"umbrella_abc": reg.embedding}
+
+scan = scan_image("uploads/pi_events/frame.jpg")
+identified = identify_image("uploads/pi_events/frame.jpg", gallery, threshold=0.75)
+```
+
+`register_image(...)` 回傳使用者手機照片的 umbrella embedding，backend 應存進 DB。`identify_image(...)` 接收 Pi scene image 和 DB gallery，回傳每個 detected umbrella 的 best match。
+
+### FastAPI Service
+
+啟動 vision service：
+
+```bash
+uvicorn vision.service:app --host 0.0.0.0 --port 8001
+```
+
+Health check：
+
+```bash
+curl http://localhost:8001/health
+```
+
+註冊手機照片：
+
+```bash
+curl -X POST http://localhost:8001/vision/register \
+  -H 'Content-Type: application/json' \
+  -d '{"image_path":"vision/img_converted/IMG_7590.jpg"}'
+```
+
+掃描 Pi scene：
+
+```bash
+curl -X POST http://localhost:8001/vision/scan \
+  -H 'Content-Type: application/json' \
+  -d '{"image_path":"vision/img_converted/IMG_7591.jpg"}'
+```
+
+掃描並比對 backend gallery：
+
+```bash
+curl -X POST http://localhost:8001/vision/identify \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "image_path":"vision/img_converted/IMG_7591.jpg",
+    "gallery":{"umbrella_abc":[0.01, -0.02]},
+    "threshold":0.75
+  }'
+```
+
+實際 backend 串接時，`gallery` 應該來自 DB 裡每把 registered umbrella 的 embedding，不是手寫範例。
+
+### Backend Integration Point
+
+Backend 目前的 `backend/app/vision_adapter.py` 可以改成兩種方式之一：
+
+1. HTTP call `vision/service.py`：推薦。backend 不需要安裝 Torch / Ultralytics，只要送 image path 或未來的 S3-localized path 給 vision service。
+2. 直接 import `vision.adapter`：開發期簡單，但 backend 啟動會載入 heavy ML dependencies。
+
+建議正式流程：
+
+```text
+user uploads phone photo
+  -> backend stores image
+  -> backend calls POST /vision/register
+  -> backend stores returned embedding in umbrella.features / owner_embedding
+
+Pi uploads scene image or event image
+  -> backend stores image
+  -> backend loads active umbrella embeddings from DB as gallery
+  -> backend calls POST /vision/identify
+  -> backend updates umbrella status / event association based on best_match_id
+```
+
+目前 service 只吃本機 `image_path`。如果之後圖片放 S3，建議 backend 先把 S3 object 下載或掛載成 vision service 可讀的 local path，再呼叫 service；不要讓 Pi 直接呼叫 ML。
 
 ## Dataset
 
@@ -246,6 +359,18 @@ python vision/scripts/clip/inference.py phone.jpg pi_crop.jpg
 python vision/scripts/clip/benchmark.py phone.jpg pi_crop.jpg
 ```
 
+比較 full-image CLIP 和 YOLO-crop + CLIP：
+
+```bash
+python vision/scripts/clip/compare_crop_clip.py
+```
+
+跑一個接近 backend contract 的本機端到端測試：
+
+```bash
+python vision/scripts/clip/e2e_test.py
+```
+
 ## Current Model
 
 目前最新模型是 YOLO11s，在 Kaggle T4 x2 上訓練 90 epochs。
@@ -274,7 +399,7 @@ v8n 數字取自 epoch 90 final；v11s 數字取自 best epoch（Ultralytics 自
 
 - 補真實 GuardianRack 場景資料：圖書館入口、地上折疊傘、不同光線、遮擋、多人經過。
 - 用實際 phone photo / Pi crop 測 CLIP similarity threshold，支援 enhanced multi-modal protection。
-- 定義輸出格式：bounding box、confidence、feature、similarity、event metadata，讓 backend 可以穩定存入 DB。
+- 讓 backend branch 的 `backend/app/vision_adapter.py` 改成呼叫 `vision/service.py` 或 `vision.adapter`，取代目前的 mock hash feature。
 - 建立 vision inference service，讓 backend 可以呼叫 YOLO detection + embedding matching。
 - 評估 ONNX Runtime export 以降低 CPU inference 延遲。
 
