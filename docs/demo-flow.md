@@ -52,11 +52,19 @@ http://localhost:5173/checkin
 
 5. 複製畫面上的 `umbrella_id`。
 
-6. 模擬 Ground Guardian 偵測到雨傘放入：
+6. 啟動本機 MQTT broker，或改用 AWS IoT Core 測試環境：
+
+```bash
+mosquitto -p 1883
+```
+
+7. 模擬 Ground Guardian 偵測到雨傘放入：
 
 ```bash
 cd guardianrack/pi-client
 python simulate_event.py \
+  --broker localhost \
+  --port 1883 \
   --node ground_guardian \
   --event object_added \
   --umbrella-id <umbrella_id> \
@@ -64,18 +72,22 @@ python simulate_event.py \
   --image sample_images/umbrella_black.jpg
 ```
 
-7. 打開 dashboard：
+8. 確認 broker 或 AWS IoT Core 已收到事件。
+
+9. 如果已經接好 IoT rule + Lambda / consumer，再打開 dashboard：
 
 ```text
 http://localhost:5173/dashboard
 ```
 
-8. 確認 visible count 增加，雨傘顯示 Basic mode。
+10. 確認 visible count 增加，雨傘顯示 Basic mode。
 
-9. 模擬雨傘被拿走：
+11. 模擬雨傘被拿走：
 
 ```bash
 python simulate_event.py \
+  --broker localhost \
+  --port 1883 \
   --node ground_guardian \
   --event object_removed \
   --umbrella-id <umbrella_id> \
@@ -83,15 +95,15 @@ python simulate_event.py \
   --image sample_images/umbrella_removed.jpg
 ```
 
-10. 打開：
+12. 如果 consumer 已完成狀態同步，打開：
 
 ```text
 http://localhost:5173/umbrella/<umbrella_id>
 ```
 
-11. 點「This wasn't me」。
+13. 點「This wasn't me」。
 
-12. 回 dashboard 確認 missing report count 增加。
+14. 回 dashboard 確認 missing report count 增加。
 
 ## Enhanced Protection Demo
 
@@ -108,11 +120,13 @@ http://localhost:5173/umbrella/<umbrella_id>
 ```bash
 cd guardianrack/pi-client
 python simulate_event.py \
+  --broker localhost \
+  --port 1883 \
   --node ground_guardian \
   --event heartbeat
 ```
 
-Dashboard event timeline 會看到 heartbeat event。
+如果已接好 consumer，dashboard event timeline 會看到 heartbeat event。
 
 ## 常見問題
 
@@ -122,11 +136,18 @@ Dashboard event timeline 會看到 heartbeat event。
 - 確認 frontend `VITE_API_BASE` 是否正確。
 - 確認 browser console 是否有 CORS error。
 
-如果 pi-client 上傳失敗：
+如果 MQTT publish 失敗：
 
-- 確認 backend 正在跑。
+- 確認 broker 或 AWS IoT Core endpoint 可連線。
+- 確認 `--broker`、`--port`、憑證參數是否正確。
 - 確認 `umbrella_id` 是 register 後得到的 id。
 - 確認 image path 存在。
+
+如果 MQTT publish 成功但 dashboard 沒更新：
+
+- 確認 IoT rule 是否已建立。
+- 確認 Lambda / consumer 是否正在處理 `guardianrack/pi/+/events`。
+- 確認 consumer 是否有成功寫入 backend 使用的資料庫。
 
 如果 dashboard count 看起來怪：
 

@@ -7,7 +7,7 @@
 - 建立臨時使用者 session。
 - 接收手機端可選的雨傘近照。
 - 建立 Basic / Enhanced protection 的 umbrella record。
-- 接收 Pi camera node 上傳的事件。
+- 提供 Pi event consumer 要寫入的資料模型與狀態轉換邏輯。
 - 根據 `object_added` / `object_removed` 更新雨傘狀態。
 - 提供 dashboard summary、recent events、recent umbrellas。
 - 使用 PostgreSQL 儲存資料。
@@ -69,9 +69,10 @@ Umbrellas:
 - `POST /api/umbrellas/{umbrella_id}/report-missing`
 - `POST /api/umbrellas/{umbrella_id}/close`
 
-Pi events:
+Pi event ingestion:
 
-- `POST /api/pi/events`
+- AWS IoT Core rule -> Lambda / consumer -> backend data store
+- `POST /api/pi/events` 目前保留給 local development / compatibility，不是正式 Pi 整合主路徑
 
 Dashboard:
 
@@ -83,14 +84,14 @@ Dashboard:
 
 目前 codebase 只是可跑的 backend skeleton。要做到完整成果，後端同學的責任不只是 API，也包含 cloud readiness。
 
-- 確認 API response fields 是否符合 frontend、pi-client、vision adapter 需求。
+- 確認 API response fields 與 MQTT consumer 寫入資料格式是否符合 frontend、pi-client、vision adapter 需求。
 - 補更完整的 error handling 和 validation。
 - 規劃 session 過期和 timeout 行為。
 - 把 `LocalStorage` 換成 `S3Storage`，如果要上 AWS。
 - 把 `Base.metadata.create_all()` 換成 Alembic migration，如果要長期維護。
 - 加上 authentication 或 demo token，如果之後需要限制 dashboard 存取。
 - 規劃 RDS PostgreSQL 連線、secrets、正式環境變數。
-- 加上 request logging、event audit trail、基本 observability。
+- 加上 request logging、MQTT event audit trail、基本 observability。
 - 和 Integration owner 一起維護 `docs/api-contract.md`，API 改動要同步文件。
 
 ## 從目前 codebase 到完整成果的後端 loading
@@ -104,10 +105,10 @@ Dashboard:
 
 ## 不要破壞的地方
 
-- 不要隨便改 API path，frontend 和 pi-client 會依賴。
+- 不要隨便改 API path，frontend 會依賴。
 - 不要隨便改 response field 名稱，例如 `umbrella_id`、`protection_mode`、`evidence_sources`、`image_url`。
-- `POST /api/pi/events` 的 form field 名稱要保持穩定：
-  `node_id`、`event_type`、`umbrella_id`、`session_id`、`zone`、`timestamp`、`metadata`、`image`。
+- MQTT event payload 欄位名稱要保持穩定：
+  `event_id`、`node_id`、`event_type`、`umbrella_id`、`session_id`、`zone`、`timestamp`、`metadata`、`image`。
 - `storage.save_upload(file, prefix) -> public_url` 這個介面要保留，之後換 S3 才不會影響其他程式。
 - `vision_adapter.build_features(...)` 的輸出要能存進 `Umbrella.features` JSON 欄位。
 

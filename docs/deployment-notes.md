@@ -8,7 +8,7 @@
 - Database: Docker Compose PostgreSQL。
 - Image storage: local filesystem。
 - Frontend: Vite dev server。
-- Pi events: HTTP multipart upload。
+- Pi events: MQTT publish 到 AWS IoT Core。
 - Notifications: backend log mock。
 
 ## AWS-friendly 對應
@@ -37,8 +37,8 @@ Frontend:
 
 Pi events:
 
-- 目前用 HTTP POST。
-- 後續可改 AWS IoT Core MQTT，再由 Lambda 或 backend consumer 寫入資料庫。
+- 目前以 AWS IoT Core MQTT 為主。
+- 由 IoT rule 轉送 Lambda 或 backend consumer，再寫入資料庫與儲存層。
 
 Notifications:
 
@@ -77,4 +77,4 @@ UPLOAD_DIR
 
 4. 前端部署到 Amplify 或 S3 + CloudFront。
 5. 設定 `VITE_API_BASE`。
-6. Pi client 的 `--backend` 改成正式 backend URL。
+6. Pi client 設定正式 MQTT endpoint、憑證、topic 與 IoT policy。
