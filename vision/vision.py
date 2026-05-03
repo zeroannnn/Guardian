@@ -5,6 +5,12 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageChops
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG = ROOT / "vision/configs.yaml"
+
+_clip_encoder: Any | None = None
 
 
 def _load_rgb(image_path: str) -> Image.Image:
@@ -49,6 +55,38 @@ def detect_frame_difference(before_path: str, after_path: str) -> dict[str, Any]
         "changed_pixel_ratio": round(changed_pixels / total_pixels, 4),
         "object_changed": mean_diff > 8.0,
     }
+
+
+def _get_clip_encoder():
+    global _clip_encoder
+    if _clip_encoder is None:
+        from vision.clip.encoder import ClipEncoder
+
+        config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["clip"]["inference"]
+        weights = config.get("weights")
+        weights_path = str(ROOT / weights) if weights else None
+        _clip_encoder = ClipEncoder(
+            model_name=config["model"],
+            pretrained=config.get("pretrained", "openai"),
+            weights_path=weights_path,
+            device=config.get("device", "cpu"),
+        )
+    return _clip_encoder
+
+
+def clip_encode(image_path: str) -> list[float]:
+    """Encode an image using CLIP ViT-B/32 and return a 512-dimensional embedding."""
+    return _get_clip_encoder().encode(image_path)
+
+
+def clip_encode_pil(image: Image.Image) -> list[float]:
+    """Encode a PIL Image using CLIP ViT-B/32 and return a 512-dimensional embedding."""
+    return _get_clip_encoder().encode(image)
+
+
+def clip_similarity(image_path_a: str, image_path_b: str) -> float:
+    """Compare two images with CLIP cosine similarity for Enhanced Mode matching."""
+    return _get_clip_encoder().similarity(image_path_a, image_path_b)
 
 
 if __name__ == "__main__":

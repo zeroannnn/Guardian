@@ -1,0 +1,71 @@
+yolo:
+  default: local
+
+  smoke:
+    model: yolo11s.pt
+    data: vision/runs/guardianrack_data.yaml
+    dataset_root: vision/datasets
+    source_train: mixed_umbrella/train.txt
+    source_val: mixed_umbrella/val.txt
+    runtime_train: vision/runs/guardianrack_train.txt
+    runtime_val: vision/runs/guardianrack_val.txt
+    epochs: 3
+    imgsz: 640
+    batch: 8
+    device: cpu
+    project: vision/runs
+    name: guardianrack_umbrella_smoke
+    val:
+      imgsz: 640
+      device: cpu
+
+  local:
+    model: yolo11s.pt
+    data: vision/runs/guardianrack_data.yaml
+    dataset_root: vision/datasets
+    source_train: mixed_umbrella/train.txt
+    source_val: mixed_umbrella/val.txt
+    runtime_train: vision/runs/guardianrack_train.txt
+    runtime_val: vision/runs/guardianrack_val.txt
+    epochs: 30
+    imgsz: 640
+    batch: 8
+    device: cpu
+    project: vision/runs
+    name: guardianrack_umbrella_local
+    val:
+      imgsz: 640
+      device: cpu
+
+  continue_local:
+    model: vision/artifacts/yolo11s-kaggle-latest/best.pt
+    data: vision/runs/guardianrack_data.yaml
+    dataset_root: vision/datasets
+    source_train: mixed_umbrella/train.txt
+    source_val: mixed_umbrella/val.txt
+    runtime_train: vision/runs/guardianrack_train.txt
+    runtime_val: vision/runs/guardianrack_val.txt
+    epochs: 10
+    imgsz: 640
+    batch: 8
+    device: cpu
+    project: vision/runs
+    name: guardianrack_umbrella_continue
+    val:
+      imgsz: 640
+      device: cpu
+
+  inference:
+    model: vision/artifacts/yolo11s-kaggle-latest/best.pt
+    input: vision/img_converted
+    output: vision/runs/inference
+    imgsz: 640
+    conf: 0.20
+
+clip:
+  inference:
+    model: ViT-B-32
+    pretrained: openai
+    imgsz: 224
+    device: cpu
+    weights:

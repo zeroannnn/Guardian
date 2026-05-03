@@ -1,3 +1,8 @@
-Pillow==11.0.0
+Pillow>=11.1.0
+pi-heif
 numpy==2.2.1
-
+matplotlib
+PyYAML
+ultralytics
+open-clip-torch
+torch
