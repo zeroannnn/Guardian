@@ -15,8 +15,9 @@ PYTHONPATH=. .venv/Scripts/python -m uvicorn vision.service:app --port 8001
 # Terminal B: backend (SQLite + LocalStorage + mock SNS)
 PYTHONPATH=backend DATABASE_URL="sqlite:///./guardian_dev.db" .venv/Scripts/python -m scripts.reset_db
 PYTHONPATH=backend DATABASE_URL="sqlite:///./guardian_dev.db" USE_AWS=false \
-    VISION_SERVICE_URL="http://127.0.0.1:8001" VISION_MATCH_THRESHOLD=0.6 \
+    VISION_SERVICE_URL="http://127.0.0.1:8001" \
     .venv/Scripts/python -m uvicorn app.main:app --port 8000
+# (VISION_MATCH_THRESHOLD defaults to 0.55 since Plan A; only override for tuning experiments)
 
 # Terminal C: frontend
 cd frontend && npm run dev
@@ -79,7 +80,7 @@ PYTHONPATH=backend DATABASE_URL="sqlite:///./guardian_dev.db" USE_AWS=true \
     --image vision/img_converted/openimages_22009267df1eef43.jpg
 ```
 
-> **Note**：這裡用同一張圖示範「同樣的傘」，CLIP similarity 會回 1.0。換另一張就低（CLIP zero-shot 對 fungible items 區分能力是 ML team v2 的工作）。
+> **Note**：這裡用同一張圖示範「同樣的傘」，CLIP similarity 會回 1.0。換另一張就低（CLIP zero-shot 對 fungible items 區分能力是 ML team v2 的工作）。Plan A 之後 ambiguity band [0.45, 0.70] 內顯示的分數是 fused (`0.7×CLIP + 0.3×HSV`)，不是純 CLIP cosine；同圖比對仍 ≈ 1.0。
 
 預期 4 秒內：
 - 視窗 A `/umbrella/:id` badge 變 **"Verified by CLIP match"**
@@ -164,6 +165,7 @@ PYTHONPATH=backend DATABASE_URL="sqlite:///./guardian_dev.db" USE_AWS=true \
 
 如果 register 回 400：
 - "Phone photo required" —  漏掉 photo upload 了，重來
+- "No umbrella detected in image. Try better lighting..." —  vision strict mode 三段 escalation 都沒抓到傘。前端會自動退回 photo step，按 **Pick a different photo** 重拍（plain wall + 充足光線、傘填滿畫面、open 比 folded 容易）
 
 如果 fake_pi_event 回 200 但 dashboard 沒更新：
 - 檢查傳的 `umbrella_id` 對不對（從 `/umbrella/:id` URL 複製）

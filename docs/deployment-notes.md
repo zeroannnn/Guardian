@@ -41,7 +41,7 @@ AWS_S3_BUCKET=guardianrack-event-images-...
 SNS_ALERT_TOPIC_ARN=arn:aws:sns:...
 VISION_SERVICE_URL=http://<vision-host>:8001
 CORS_ORIGINS=https://<frontend-domain>       # 不要 *
-VISION_MATCH_THRESHOLD=0.6                   # demo 場域可調
+VISION_MATCH_THRESHOLD=0.55                  # default since Plan A; demo 場域可調
 IOT_TOPIC_PREFIX=guardianrack
 ```
 
@@ -83,7 +83,7 @@ voclabs lab session 有時限（< 4 小時）。Session expire 後 STS credentia
 - 沒有 request audit log
 - 沒有 Alembic migration（用 `scripts/reset_db.py` 一鍵重建是 demo-only）
 - vision service 沒做 model registry / version pin（用 best.pt 直接放在 path 上）
-- CLIP zero-shot 對 fungible items 區分弱（ML 限制，不是部署問題）
+- CLIP zero-shot 對 fungible items 區分弱；Plan A (TTA + HSV ambiguity-band fusion + detection escalation) 是 v1.5 mitigations，仍非 fine-tune（ML 限制，不是部署問題）。詳見 [`docs/research-umbrella-cv-best-practices.md`](research-umbrella-cv-best-practices.md)。
 
 ## AWS Academy voclabs 限制（重要）
 

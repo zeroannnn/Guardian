@@ -82,7 +82,7 @@ Then run uvicorn with `--host 0.0.0.0` so the phone can reach it:
 ```powershell
 $env:USE_AWS = "false"
 $env:VISION_SERVICE_URL = "http://127.0.0.1:8001"
-$env:VISION_MATCH_THRESHOLD = "0.6"
+# VISION_MATCH_THRESHOLD defaults to 0.55 since Plan A; only set to override.
 .venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --log-level info
 ```
 
@@ -131,9 +131,11 @@ In a 4th terminal, simulate the Pi seeing your umbrella appear:
 
 For best storytelling, **use a similar umbrella image to what you photographed**.
 The CLIP zero-shot baseline gives roughly 0.7-0.95 between two umbrella photos
-(same image -> 1.0). Threshold is `VISION_MATCH_THRESHOLD=0.6`, so most pairs
-will land as `is_match=true`. To deliberately fail the match, send an
-unrelated image (no umbrella).
+(same image -> 1.0). Threshold default is `VISION_MATCH_THRESHOLD=0.55` (Plan A);
+CLIP cosine in `[0.45, 0.70]` triggers fused score `0.7×CLIP + 0.3×HSV`, so most
+phone-vs-Pi pairs land as `is_match=true`. To deliberately fail the match, send
+an unrelated image (no umbrella) — three-stage YOLO escalation will still report
+`vision_num_detected=0` and `similarity=0.0`.
 
 The phone's `/umbrella/:id` page will refresh every 4 s — watch the badge
 flip from "Enhanced" to "Verified by CLIP match", and the similarity score
@@ -186,6 +188,7 @@ also accumulate; they're gitignored, safe to delete manually.
 | Frontend loads but every API call fails | `VITE_API_BASE` not set, browser hits `localhost:8000` from phone | restart vite with the env var |
 | Register returns 503 | vision service down or `VISION_SERVICE_URL` wrong | check Terminal A still running |
 | Register returns 400 "Phone photo required" | photo upload didn't finish before tap | re-upload, then register |
+| Register returns 400 "No umbrella detected in image" | YOLO 3-stage escalation (640 → 1280+aug → half-conf+1280+aug) all missed; folded-black/dim/cluttered scene | tap **Pick a different photo**; retake against plain wall + good light, umbrella filling more of the frame |
 | Similarity always 0 / 1.0 only | sent the same image twice; OK for happy path | use a different image to see varied scores |
 | Dashboard stale | polling is 4 s; refresh manually | not a bug |
 

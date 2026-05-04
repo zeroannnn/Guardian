@@ -127,7 +127,7 @@ guardianrack/pi/{node_id}/ack
   "metadata": {
     "confidence": 0.95,
     "object_color": "black",
-    "detection_model": "yolov8"
+    "detection_model": "yolo11s"
   }
 }
 ```

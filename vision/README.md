@@ -6,7 +6,7 @@
 
 ```text
 vision/
-  pipeline.py                # 核心 ML：YOLO detect -> crop -> CLIP embed -> gallery match
+  pipeline.py                # 核心 ML：YOLO detect (3-stage escalation) → crop → CLIP TTA encode + HSV histogram → fused gallery match (Plan A)
   adapter.py                 # 穩定 Python API：把 pipeline dataclass 轉成 JSON-safe schema
   api_models.py              # Pydantic request/response schema，backend contract 寫在這裡
   service.py                 # FastAPI vision service，讓 backend 用 HTTP 呼叫 heavy ML
@@ -56,7 +56,7 @@ diff = detect_frame_difference("before.jpg", "after.jpg")
 clip_score = clip_similarity("phone.jpg", "pi_crop.jpg")
 ```
 
-`compare_images` 是輕量 histogram baseline；`clip_similarity` 是 Enhanced Mode 的 cross-view matching baseline。CLIP 可以比較手機近照與 Pi crop，但目前還沒有 fine-tune，也還沒有正式 threshold。
+`compare_images` 是輕量 histogram baseline；`clip_similarity` 是 Enhanced Mode 的 cross-view matching baseline。CLIP 可以比較手機近照與 Pi crop。Plan A 已加 TTA + HSV histogram fusion + detection escalation；正式 threshold 是 0.55（來自 `vision/scripts/clip/calibrate_threshold.py` 校準）。仍未 fine-tune；rationale + 數字依據詳見 [`docs/research-umbrella-cv-best-practices.md`](../docs/research-umbrella-cv-best-practices.md)。
 
 ## Vision Pipeline API
 
@@ -89,13 +89,25 @@ YOLO + CLIP
 from vision.adapter import identify_image, register_image, scan_image
 
 reg = register_image("uploads/phone_photos/user_a.jpg")
+# reg.embedding (512-d, TTA-averaged), reg.hsv_histogram (1024-d)
 gallery = {"umbrella_abc": reg.embedding}
+gallery_features = {
+    "umbrella_abc": {
+        "embedding": reg.embedding,
+        "hsv_histogram": reg.hsv_histogram,
+    },
+}
 
 scan = scan_image("uploads/pi_events/frame.jpg")
-identified = identify_image("uploads/pi_events/frame.jpg", gallery, threshold=0.75)
+identified = identify_image(
+    "uploads/pi_events/frame.jpg", gallery,
+    threshold=0.55, gallery_features=gallery_features,
+)
 ```
 
-`register_image(...)` 回傳使用者手機照片的 umbrella embedding，backend 應存進 DB。`identify_image(...)` 接收 Pi scene image 和 DB gallery，回傳每個 detected umbrella 的 best match。
+`register_image(...)` 回傳手機照片的 umbrella embedding **和** 1024-d HSV histogram，backend 應一起存進 DB。預設 strict 模式；YOLO 完全沒抓到傘時會回 HTTP 422 + `"No umbrella detected..."` detail，backend 應翻成 400 讓使用者重拍。
+
+`identify_image(...)` 接收 Pi scene image 和 DB gallery。`gallery_features` 是 optional：當 CLIP cosine 落在 ambiguity band `[0.45, 0.70]` 時，會用 fused score `0.7×CLIP + 0.3×HSV` 做 tie-break；不傳則退回純 CLIP cosine。Plan A constants + ambiguity band 來源見 [`docs/research-umbrella-cv-best-practices.md`](../docs/research-umbrella-cv-best-practices.md)。
 
 ### FastAPI Service
 
@@ -127,7 +139,7 @@ curl -X POST http://localhost:8001/vision/scan \
   -d '{"image_path":"vision/img_converted/IMG_7591.jpg"}'
 ```
 
-掃描並比對 backend gallery：
+掃描並比對 backend gallery（純 CLIP cosine 路徑）：
 
 ```bash
 curl -X POST http://localhost:8001/vision/identify \
@@ -135,11 +147,29 @@ curl -X POST http://localhost:8001/vision/identify \
   -d '{
     "image_path":"vision/img_converted/IMG_7591.jpg",
     "gallery":{"umbrella_abc":[0.01, -0.02]},
-    "threshold":0.75
+    "threshold":0.55
   }'
 ```
 
-實際 backend 串接時，`gallery` 應該來自 DB 裡每把 registered umbrella 的 embedding，不是手寫範例。
+帶 HSV histogram 觸發 fused match（Plan A，建議路徑）：
+
+```bash
+curl -X POST http://localhost:8001/vision/identify \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "image_path":"vision/img_converted/IMG_7591.jpg",
+    "gallery":{"umbrella_abc":[0.01, -0.02]},
+    "gallery_features":{
+      "umbrella_abc":{
+        "embedding":[0.01, -0.02],
+        "hsv_histogram":[0.001, 0.002]
+      }
+    },
+    "threshold":0.55
+  }'
+```
+
+實際 backend 串接時，`gallery` 與 `gallery_features` 都來自 DB 裡每把 registered umbrella 的 `features.{phone_embedding, phone_hsv_histogram}`，不是手寫範例。
 
 ### Backend Integration Point
 
@@ -398,10 +428,11 @@ v8n 數字取自 epoch 90 final；v11s 數字取自 best epoch（Ultralytics 自
 ## 下一步
 
 - 補真實 GuardianRack 場景資料：圖書館入口、地上折疊傘、不同光線、遮擋、多人經過。
-- 用實際 phone photo / Pi crop 測 CLIP similarity threshold，支援 enhanced multi-modal protection。
-- 讓 backend branch 的 `backend/app/vision_adapter.py` 改成呼叫 `vision/service.py` 或 `vision.adapter`，取代目前的 mock hash feature。
-- 建立 vision inference service，讓 backend 可以呼叫 YOLO detection + embedding matching。
+- 已加 [`vision/scripts/clip/calibrate_threshold.py`](scripts/clip/calibrate_threshold.py) 從 CSV pair 校 threshold；持續補真實 deployment data 校第二輪。
+- ✅ 已完成：`backend/app/vision_adapter.py` 透過 httpx 呼叫 `vision/service.py`，並支援 `gallery_features` 帶 HSV histogram。
+- ✅ 已完成：`vision/service.py` FastAPI vision service。
 - 評估 ONNX Runtime export 以降低 CPU inference 延遲。
+- v1.6 候選：DINOv2 ViT-B/14 swap（+8–10 absolute Top-1 預期）、Grounding DINO 文字 prompt fallback 偵測、SAM2 foreground mask。詳見 [`docs/research-umbrella-cv-best-practices.md`](../docs/research-umbrella-cv-best-practices.md) §5 Plan B。
 
 ## 原則
 

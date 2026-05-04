@@ -55,7 +55,7 @@ VITE_API_BASE=http://localhost:8000 npm run dev
 - 讓 demo flow 更順，減少現場操作成本。
 - v1.5 一律 enhanced（phone photo 必填）—  demo 強調「手機照片 + Pi crop multi-modal evidence」，不再對比 Basic mode。
 - 強化 demo storytelling：評審要能快速理解「我們不防偷，我們留 evidence + alert」（Sharing E Umbrella lesson）。
-- 強化 loading、error、empty state（特別是 vision service 503、register 400）。
+- Vision service 503、register 400 (vision no-detection) 已支援：`ApiError` 帶 status，400 會自動退回 photo step + 「Pick a different photo」按鈕（程式直接喚起 native picker）。後續可加 toast / clearer copy。
 - 改善手機版 `/checkin` 操作體驗。
 - Dashboard 重點：Verified (CLIP match) count、Reported missing、實時 event timeline。
 - 如果時間夠，可以加簡單 QR code landing 說明頁。

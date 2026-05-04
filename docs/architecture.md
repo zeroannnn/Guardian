@@ -112,7 +112,7 @@ sessions ── 1:1 ── umbrellas ── 1:N ── pi_events
 | Table | 主要欄位 |
 |---|---|
 | `sessions` | id, user_name, email, status, phone_photo_url, linked_umbrella_id |
-| `umbrellas` | id, session_id, status, protection_mode (= "enhanced"), evidence_sources, zone, owner_photo_url, scene_crop_url, features (CLIP embedding JSON), metadata (similarity, is_match) |
+| `umbrellas` | id, session_id, status, protection_mode (= "enhanced"), evidence_sources, zone, owner_photo_url, scene_crop_url, features (`phone_embedding` 512-d + `phone_hsv_histogram` 1024-d + `model_version` + `used_fallback`), metadata (`similarity`, `is_match`, `secondary_score`, `vision_num_detected`) |
 | `pi_events` | id, **event_id (UNIQUE)**, node_id, event_type, umbrella_id, session_id, zone, timestamp, image_url |
 | `missing_reports` | id, umbrella_id, session_id, status, note |
 
@@ -145,9 +145,12 @@ sessions ── 1:1 ── umbrellas ── 1:N ── pi_events
 
 ### Vision (GTcoding)
 - FastAPI service on port 8001
-- YOLO11s detection + CLIP ViT-B/32 encoder
+- YOLO11s detection (3-stage escalation: imgsz=640 → 1280+augment → half-conf+1280+augment) + CLIP ViT-B/32 encoder (4-variant TTA averaging) + 1024-d HSV histogram secondary cue
 - Endpoints: `/vision/{register,scan,identify,compare}`
+- `/vision/register` returns 422 + "No umbrella detected..." when YOLO misses all three stages; backend 翻成 400 让用户重拍
+- `/vision/identify` 接受 optional `gallery_features` 帶 HSV histogram → CLIP cosine 落在 [0.45, 0.70] ambiguity band 时触发 fused score `0.7×CLIP + 0.3×HSV`
 - Contract 定在 `vision/api_models.py`，**backend 不直接 import torch / ultralytics**
+- Plan A constants + ambiguity band rationale 详见 [`docs/research-umbrella-cv-best-practices.md`](research-umbrella-cv-best-practices.md)
 
 ### Infra (bread, infra/)
 - `deploy.py` idempotent deploy（S3 + SQS DLQ + Lambda + IoT Rules + SNS topic + email subs）
@@ -180,7 +183,7 @@ sessions ── 1:1 ── umbrellas ── 1:N ── pi_events
 
 ## MVP 限制（已知 + 故意）
 
-- 沒有 fine-tuned ReID（pretrained CLIP zero-shot 區分 fungible items 弱）
+- 沒有 fine-tuned ReID；pretrained CLIP + Plan A (TTA + HSV ambiguity-band fusion + detection escalation) 已是 v1.5 上限，fine-tune 仍是 v2 工作。詳見 [`docs/research-umbrella-cv-best-practices.md`](research-umbrella-cv-best-practices.md)。
 - 沒有 magic-link recovery（清 localStorage / 換裝置 = 失去 owner 身份）
 - 沒有 HTTPS（HTTP-only，session_id 在 LAN 可被嗅探）
 - 沒有 rate limit / abuse prevention

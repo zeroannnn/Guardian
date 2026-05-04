@@ -22,7 +22,7 @@ GuardianRack **不防止偷竊**（沒有實體鎖、沒有 GPS）。它做兩�
 
 ## 目前還不是什麼
 
-- 還沒有 fine-tuned umbrella ReID 模型（pretrained CLIP zero-shot 對 fungible items 區分能力有限，是已知限制）
+- 還沒有 fine-tuned umbrella ReID（pretrained CLIP zero-shot 對 fungible items 區分能力有限）— v1.5 已加 Plan A：CLIP TTA averaging + 1024-d HSV histogram fusion 在 ambiguity band [0.45, 0.70] 做 tie-break、YOLO 偵測 3-stage escalation (640 → 1280+aug → half-conf+1280+aug)、threshold 從 0.75 降到 0.55；fine-tune 仍是 v2 工作。詳見 [docs/research-umbrella-cv-best-practices.md](docs/research-umbrella-cv-best-practices.md)。
 - Backend / vision service / frontend 還沒上 AWS（用 video demo 取代 live demo）
 - Owner credential 是 session_id-as-bearer，沒有 magic-link cross-device recovery
 - 沒做 rate limit / formal audit logging / Alembic migration / HTTPS
@@ -81,8 +81,8 @@ PYTHONPATH=backend DATABASE_URL="sqlite:///./guardian_dev.db" \
     .venv/Scripts/python -m scripts.reset_db
 PYTHONPATH=backend DATABASE_URL="sqlite:///./guardian_dev.db" \
     USE_AWS=false VISION_SERVICE_URL="http://127.0.0.1:8001" \
-    VISION_MATCH_THRESHOLD=0.6 \
     .venv/Scripts/python -m uvicorn app.main:app --port 8000
+# VISION_MATCH_THRESHOLD defaults to 0.55 since Plan A; only override for tuning
 
 # Terminal C: frontend
 cd frontend && npm run dev
@@ -141,6 +141,7 @@ backend / vision / frontend 還沒上雲，video demo 不需要。詳細：[infr
 - [docs/demo-flow.md](docs/demo-flow.md) —  現場 / 影片 demo 腳本
 - [docs/deployment-notes.md](docs/deployment-notes.md) —  AWS 上雲方向 + voclabs 限制
 - [docs/manual-test-guide.md](docs/manual-test-guide.md) —  沒 Pi 也能 hands-on 測 frontend + backend
+- [docs/research-umbrella-cv-best-practices.md](docs/research-umbrella-cv-best-practices.md) —  Plan A 背景：CLIP TTA + HSV fusion + detection escalation 的論證、benchmarks 與閾值來源
 
 各組同學：
 
@@ -179,7 +180,7 @@ guardianrack/
 | AWS infra (S3 / SQS / Lambda / IoT Rules / SNS) | ✅ deployed to voclabs |
 | Pi client (s3_presigned image_mode) | ✅ az's framework + bread additions |
 | Frontend UI (drop Basic, name+email, owner auth, CLIP score display) | ✅ |
-| Vision service (YOLO11s + CLIP ViT-B/32) | ✅ pretrained baseline |
+| Vision service (YOLO11s + CLIP ViT-B/32) | ✅ pretrained + Plan A (TTA, HSV fusion, detect-escalation) |
 | Vision fine-tune (CLIP-ReID for fungible items) | ⏳ ML team v2 |
 | Backend on AWS (App Runner / EC2) | ⏳ video demo 不需要 |
 | Frontend on AWS (S3 + CloudFront) | ⏳ 同上 |

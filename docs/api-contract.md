@@ -68,9 +68,14 @@ Response:
 ### POST `/api/sessions/{session_id}/register`
 
 註冊雨傘。**v1.5 起需要先上傳手機照片**（沒上傳會回 400）。Backend 會：
-1. 呼叫 `vision/service.py /vision/register` 取得 phone CLIP embedding
-2. 存到 `umbrellas.features.phone_embedding`
+1. 呼叫 `vision/service.py /vision/register` 取得 phone CLIP embedding + 1024-d HSV histogram
+2. 存到 `umbrellas.features.{phone_embedding, phone_hsv_histogram, model_version, used_fallback}`
 3. 透過 MQTT publish capture command 到 `guardianrack/control/{node_id}/capture` 觸發 Pi 拍照
+
+兩種 400 的可能：
+
+- `Phone photo required`：使用者沒先 POST `/photo`。
+- `No umbrella detected in image. Try better lighting...`：vision service 在 strict mode 下回 422（YOLO 三段 escalation 全 miss），backend 翻譯成 400 並把 detail 原文帶回，前端可以提示 retake photo。
 
 如果 vision service 不可用會回 503。
 
@@ -103,8 +108,16 @@ Important response fields:
 - `checkin_time`
 - `removed_time`
 - `last_seen_time`
-- `features`
-- `metadata`
+- `features` — JSON object containing:
+  - `phone_embedding` — 512-d CLIP ViT-B/32 vector (TTA-averaged over 4 variants)
+  - `phone_hsv_histogram` — 1024-d L1-normalised HSV histogram (16×16×4 bins)
+  - `model_version` — e.g. `"yolo11s+clip-vit-b32"`
+  - `used_fallback` — `false` 在 strict 模式下；`true` 只可能在非 strict caller (e.g. `/vision/compare`)
+- `metadata` — JSON object containing:
+  - `similarity` — top match score (CLIP cosine outside [0.45, 0.70] band, fused 0.7×CLIP + 0.3×HSV inside)
+  - `is_match` — `true` when `similarity >= VISION_MATCH_THRESHOLD`
+  - `secondary_score` — Plan A: HSV histogram cosine of the top match (0.0 when gallery_features not provided)
+  - `vision_num_detected` — how many umbrellas YOLO localised in the Pi scene
 - `recent_events`
 
 ### POST `/api/umbrellas/{umbrella_id}/report-missing`
@@ -265,7 +278,7 @@ Response fields:
 - `removed_umbrellas`
 - `missing_reports`
 - `pi_events_today`
-- `enhanced_mode_count` (v1.5: Basic mode 已移除，這個欄位等同 `total_umbrellas - unverified`)
+- `enhanced_mode_count` (v1.5: Basic mode 已移除，這個欄位實質等同 `total_umbrellas`)
 
 ### GET `/api/dashboard/events`
 

@@ -1,7 +1,10 @@
 # GuardianRack AWS Infra
 
 Idempotent deploy/teardown for the AWS layer:
-S3 (event images) + SQS DLQ + Lambda forwarder + 2 IoT Rules + SES verification.
+S3 (event images) + SQS DLQ + Lambda forwarder + 2 IoT Rules + SNS alert topic
+(with email subscriptions). SES verification runs best-effort and is silently
+skipped in voclabs since `ses:*` is fully blocked there — alerts go through
+SNS instead.
 
 Designed for **AWS Academy Learner Lab (voclabs)**. Re-runnable after every
 fresh lab session.
@@ -32,8 +35,13 @@ infra/
    - `LAB_ROLE_ARN` — `arn:aws:iam::<account>:role/LabRole` (pre-exists in voclabs).
    - `BACKEND_URL` — Lambda → backend POST target. For dev use cloudflared
      tunnel URL; for demo use deployed URL.
-   - `SES_SENDER_EMAIL` / `SES_RECIPIENT_TEST` — must be verifiable inboxes
-     (sandbox by default).
+   - `SNS_ALERT_TOPIC_NAME` — name of the alert topic (e.g.
+     `guardianrack-umbrella-alerts`). Created idempotently by `deploy.py`.
+   - `SNS_ALERT_RECIPIENTS` — comma-separated emails subscribed to the alert
+     topic. Each subscriber gets an AWS confirmation email; they MUST click
+     the link before alerts will deliver.
+   - `SES_SENDER_EMAIL` / `SES_RECIPIENT_TEST` — only relevant outside
+     voclabs (where SES works). voclabs deploys silently skip these.
 
 ## Deploy
 
@@ -52,9 +60,12 @@ What it does (idempotent — re-running is safe):
 6. Creates/replaces two **IoT Rules**:
    - `guardianrack_pi_events` — `SELECT *, topic(3) as node_id FROM 'guardianrack/pi/+/events'`
    - `guardianrack_upload_request` — `SELECT *, topic(3) as node_id FROM 'guardianrack/control/+/upload-request'`
-7. Calls SES `create_email_identity` for sender + recipient (sandbox-safe).
-   First time: AWS sends confirmation email to each. **Click the link** before
-   `notify_umbrella_removed` will deliver real email.
+7. Creates **SNS topic** `SNS_ALERT_TOPIC_NAME` (idempotent) and subscribes
+   each `SNS_ALERT_RECIPIENTS` email by `Protocol="email"`. First time: AWS
+   sends an SNS confirmation email to each address — **click the link** or
+   `notify_umbrella_removed` will silently drop alerts to that subscriber.
+8. Best-effort `SES create_email_identity` for sender + recipient — silently
+   skipped on voclabs where `ses:*` is denied; only useful outside the lab.
 
 Re-running after a fresh lab session: just `python deploy.py`. Resources
 persist across sessions; only credentials are short-lived.
@@ -73,7 +84,8 @@ hostname, point Lambda at the new one without redeploying:
 ```powershell
 .\.venv\Scripts\python.exe infra\deploy.py --step lambda   # rebuild + push lambda code
 .\.venv\Scripts\python.exe infra\deploy.py --step rules    # replace IoT rules
-.\.venv\Scripts\python.exe infra\deploy.py --step ses      # re-trigger SES verification
+.\.venv\Scripts\python.exe infra\deploy.py --step sns      # re-create topic + re-subscribe emails
+.\.venv\Scripts\python.exe infra\deploy.py --step ses      # best-effort SES (skipped in voclabs)
 ```
 
 ## Teardown
@@ -84,11 +96,12 @@ hostname, point Lambda at the new one without redeploying:
 
 Asks for `yes` confirmation. Use `--yes` to skip, `--keep-bucket` to retain S3 contents.
 
-SES identities are *not* deleted (re-verification is annoying).
+SNS topic + subscriptions are *not* deleted (re-confirming each subscriber is
+annoying). SES identities likewise.
 
 ## End-to-end smoke test
 
-After deploy succeeds and SES is verified:
+After deploy succeeds and SNS subscriptions are confirmed:
 
 ```powershell
 # 1. Publish a heartbeat to the topic the IoT Rule listens on
@@ -113,9 +126,10 @@ If Lambda forwards but backend returns 404 (BACKEND_URL not set), update via
   `iam:CreatePolicy`, `iam:AttachRolePolicy` (all denied in voclabs).
 - Region defaults to `us-east-1`. (Voclabs typically allows us-east-1 +
   us-west-2; us-east-1 is the safer default.)
-- SES presumed to be in sandbox — `create_email_identity` triggers
-  confirmation emails. Production access requires AWS support ticket and is
-  out of scope for the hackathon.
+- voclabs blocks `ses:*` entirely; alerts go through an SNS topic with
+  email subscribers. Each subscriber clicks an AWS confirmation email before
+  the first alert lands. SES code paths in `deploy.py` survive for non-voclabs
+  deployments but no-op silently inside the lab.
 - Lambda zip stays small (no third-party deps). Stays well under the 50 MB
   direct-upload limit.
 
@@ -126,5 +140,5 @@ If Lambda forwards but backend returns 404 (BACKEND_URL not set), update via
 | `AccessDenied` on `iam:PassRole` | LabRole not passable to Lambda for this account | Contact instructor; or run `aws iam get-role --role-name LabRole` first to confirm visibility |
 | Lambda creates but IoT Rule fails to invoke | Missing `lambda:add-permission` for `iot.amazonaws.com` | Re-run `deploy.py --step rules` |
 | `403 SignatureDoesNotMatch` on S3 PUT | Pi clock drift | Sync NTP on Pi |
-| SES `MessageRejected: Email address is not verified` | Sandbox + recipient not verified | Re-run `deploy.py --step ses`, click email link |
+| SNS subscriber not getting alerts | Subscription still in `PendingConfirmation` | Subscriber must click the AWS confirmation email; re-run `deploy.py --step sns` to re-issue if the subscription was removed |
 | Resources from previous lab session linger | Lab credit limit ~$100 | Run `teardown.py` between sessions to keep cost low |
