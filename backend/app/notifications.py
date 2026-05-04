@@ -31,7 +31,10 @@ def publish_sns_alert(subject: str, body_text: str, attributes: dict[str, str] |
     For the hackathon demo a single shared topic is fine; production would
     use per-user SNS subscriptions or pivot to SES.
     """
-    if not settings.use_aws or not settings.sns_alert_topic_arn:
+    # SNS is gated on the topic ARN alone, NOT on USE_AWS. This lets you keep
+    # storage on LocalStorage (USE_AWS=false) while still publishing real
+    # alerts — useful when only part of the stack is wired to AWS yet.
+    if not settings.sns_alert_topic_arn:
         logger.info("[MockSNS] Subject: %s\n%s", subject, body_text)
         return None
 
