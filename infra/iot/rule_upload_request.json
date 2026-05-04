@@ -1,0 +1,20 @@
+{
+  "sql": "SELECT *, topic(3) as node_id FROM 'guardianrack/control/+/upload-request'",
+  "awsIotSqlVersion": "2016-03-23",
+  "ruleDisabled": false,
+  "description": "GuardianRack: Pi requests presigned S3 PUT URL; Lambda mints + publishes to upload-url.",
+  "actions": [
+    {
+      "lambda": {
+        "functionArn": "REPLACE_LAMBDA_ARN"
+      }
+    }
+  ],
+  "errorAction": {
+    "sqs": {
+      "queueUrl": "REPLACE_DLQ_URL",
+      "useBase64": false,
+      "roleArn": "REPLACE_LAB_ROLE_ARN"
+    }
+  }
+}
