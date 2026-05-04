@@ -55,6 +55,11 @@ infra/.env
 infra/lambda/build/
 infra/lambda/*.zip
 
+## dev SQLite db
+guardian_dev.db
+*.sqlite
+*.sqlite3
+
 ## ad-hoc credential paste files
 ssourl.txt
 *.sso.txt
