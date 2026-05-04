@@ -8,18 +8,25 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, schemas
 from app.config import get_settings
 from app.database import Base, engine, get_db
+from app.mqtt_publisher import publish_capture
+from app.notifications import notify_umbrella_removed
 from app.storage import storage
-from app.vision_adapter import build_features
+from app.vision_adapter import (
+    VisionServiceError,
+    identify_pi_scene,
+    register_phone_photo,
+)
 
 
 settings = get_settings()
-app = FastAPI(title=settings.app_name, version="0.1.0")
-logger = logging.getLogger("guardianrack.notifications")
+app = FastAPI(title=settings.app_name, version="0.2.0")
+logger = logging.getLogger("guardianrack.main")
 
 app.add_middleware(
     CORSMiddleware,
@@ -87,6 +94,7 @@ def parse_metadata(value: str | None) -> dict | None:
 def event_to_dict(event: models.PiEvent) -> dict:
     return {
         "id": event.id,
+        "event_id": event.event_id,
         "node_id": event.node_id,
         "event_type": event.event_type,
         "umbrella_id": event.umbrella_id,
@@ -128,6 +136,22 @@ def report_to_dict(report: models.MissingReport) -> dict:
     }
 
 
+def session_to_dict(session: models.SessionModel, umbrella: models.Umbrella | None = None) -> dict:
+    return {
+        "id": session.id,
+        "created_at": session.created_at,
+        "expires_at": session.expires_at,
+        "status": session.status,
+        "user_name": session.user_name,
+        "email": session.email,
+        "phone_photo_url": session.phone_photo_url,
+        "linked_umbrella_id": session.linked_umbrella_id,
+        "checkin_url": "/checkin",
+        "status_url": f"/umbrella/{umbrella.id}" if umbrella else None,
+        "linked_umbrella": umbrella_to_dict(umbrella) if umbrella else None,
+    }
+
+
 def find_event_umbrella(db: Session, umbrella_id: str | None, session_id: str | None) -> models.Umbrella | None:
     if umbrella_id:
         return get_umbrella_or_404(db, umbrella_id)
@@ -139,28 +163,25 @@ def find_event_umbrella(db: Session, umbrella_id: str | None, session_id: str | 
 
 
 def sync_pi_evidence(umbrella: models.Umbrella, scene_crop_url: str | None, zone: str | None, timestamp: datetime) -> None:
+    """Update umbrella row with the latest Pi camera evidence.
+
+    No vision inference here — that's done explicitly in the object_added
+    branch. v1.5: protection_mode is always 'enhanced'; evidence_sources
+    grows from ['phone_photo'] to ['phone_photo','pi_camera'] when Pi sees it.
+    """
     if scene_crop_url:
         umbrella.scene_crop_url = scene_crop_url
     if zone:
         umbrella.zone = zone
     umbrella.status = "visible"
     umbrella.last_seen_time = timestamp
-    umbrella.protection_mode = "enhanced" if umbrella.owner_photo_url else "basic"
-    umbrella.evidence_sources = ["phone_photo", "pi_camera"] if umbrella.owner_photo_url else ["pi_camera"]
-    umbrella.features = build_features(umbrella.owner_photo_url, umbrella.scene_crop_url)
-
-    if umbrella.features and "phone_pi_similarity" in umbrella.features:
-        metadata = dict(umbrella.metadata_json or {})
-        metadata["similarity"] = umbrella.features["phone_pi_similarity"]
-        umbrella.metadata_json = metadata
-
-
-def notify_umbrella_removed(umbrella_id: str) -> None:
-    logger.info(
-        "Notification: umbrella %s appears to have been picked up. "
-        "If this was you, no action is needed. If not, report missing.",
-        umbrella_id,
-    )
+    umbrella.protection_mode = "enhanced"
+    sources = list(umbrella.evidence_sources or [])
+    if "phone_photo" not in sources and umbrella.owner_photo_url:
+        sources.append("phone_photo")
+    if "pi_camera" not in sources:
+        sources.append("pi_camera")
+    umbrella.evidence_sources = sources
 
 
 def count(db: Session, stmt) -> int:
@@ -173,41 +194,23 @@ def count(db: Session, stmt) -> int:
 
 
 @app.post("/api/sessions")
-def create_session(db: Session = Depends(get_db)) -> dict:
-    session = models.SessionModel(status="created")
+def create_session(payload: schemas.SessionCreate, db: Session = Depends(get_db)) -> dict:
+    session = models.SessionModel(
+        status="created",
+        user_name=payload.user_name.strip(),
+        email=payload.email,
+    )
     db.add(session)
     db.commit()
     db.refresh(session)
-
-    return {
-        "id": session.id,
-        "created_at": session.created_at,
-        "expires_at": session.expires_at,
-        "status": session.status,
-        "phone_photo_url": session.phone_photo_url,
-        "linked_umbrella_id": session.linked_umbrella_id,
-        "checkin_url": "/checkin",
-        "status_url": None,
-        "linked_umbrella": None,
-    }
+    return session_to_dict(session)
 
 
 @app.get("/api/sessions/{session_id}")
 def get_session(session_id: str, db: Session = Depends(get_db)) -> dict:
     session = get_session_or_404(db, session_id)
     umbrella = db.get(models.Umbrella, session.linked_umbrella_id) if session.linked_umbrella_id else None
-
-    return {
-        "id": session.id,
-        "created_at": session.created_at,
-        "expires_at": session.expires_at,
-        "status": session.status,
-        "phone_photo_url": session.phone_photo_url,
-        "linked_umbrella_id": session.linked_umbrella_id,
-        "checkin_url": "/checkin",
-        "status_url": f"/umbrella/{umbrella.id}" if umbrella else None,
-        "linked_umbrella": umbrella_to_dict(umbrella) if umbrella else None,
-    }
+    return session_to_dict(session, umbrella)
 
 
 @app.post("/api/sessions/{session_id}/photo")
@@ -221,7 +224,6 @@ async def upload_session_photo(
     session.status = "photo_uploaded"
     db.commit()
     db.refresh(session)
-
     return {
         "session_id": session.id,
         "phone_photo_url": session.phone_photo_url,
@@ -231,25 +233,62 @@ async def upload_session_photo(
 
 @app.post("/api/sessions/{session_id}/register")
 def register_umbrella(session_id: str, db: Session = Depends(get_db)) -> dict:
+    """Register an umbrella for a session (always Enhanced).
+
+    Requires a phone photo on the session — Basic mode is gone in v1.5.
+    Steps:
+      1. validate phone photo present (400 if not)
+      2. idempotent: return existing if already linked
+      3. create umbrella row, link to session
+      4. call vision/service register to get phone CLIP embedding
+      5. store embedding on umbrella.features
+      6. publish capture command to Pi via MQTT
+    """
     session = get_session_or_404(db, session_id)
 
     if session.linked_umbrella_id:
         umbrella = get_umbrella_or_404(db, session.linked_umbrella_id)
-    else:
-        has_phone_photo = bool(session.phone_photo_url)
-        umbrella = models.Umbrella(
-            session_id=session.id,
-            status="registered",
-            protection_mode="enhanced" if has_phone_photo else "basic",
-            evidence_sources=["phone_photo"] if has_phone_photo else [],
-            owner_photo_url=session.phone_photo_url,
+        return {
+            "umbrella_id": umbrella.id,
+            "protection_mode": umbrella.protection_mode,
+            "message": "Already registered. Now place your umbrella in the monitored area.",
+        }
+
+    if not session.phone_photo_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Phone photo required. Upload via POST /api/sessions/{id}/photo first.",
         )
-        db.add(umbrella)
-        db.flush()
-        session.status = "waiting_for_pi_detection"
-        session.linked_umbrella_id = umbrella.id
-        db.commit()
-        db.refresh(umbrella)
+
+    umbrella = models.Umbrella(
+        session_id=session.id,
+        status="registered",
+        protection_mode="enhanced",
+        evidence_sources=["phone_photo"],
+        owner_photo_url=session.phone_photo_url,
+    )
+    db.add(umbrella)
+    db.flush()  # populate umbrella.id before vision call
+
+    try:
+        register_result = register_phone_photo(session.phone_photo_url)
+    except VisionServiceError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=f"Vision register failed: {exc}") from exc
+
+    umbrella.features = {
+        "phone_embedding": register_result.get("embedding"),
+        "model_version": register_result.get("model_version"),
+        "used_fallback": register_result.get("used_fallback", False),
+    }
+
+    session.status = "waiting_for_pi_detection"
+    session.linked_umbrella_id = umbrella.id
+    db.commit()
+    db.refresh(umbrella)
+
+    # Fire-and-forget capture command. Failure here doesn't fail the request.
+    publish_capture(node_id=None, session_id=session.id, umbrella_id=umbrella.id)
 
     return {
         "umbrella_id": umbrella.id,
@@ -310,6 +349,7 @@ def close_umbrella(umbrella_id: str, db: Session = Depends(get_db)) -> dict:
 
 @app.post("/api/pi/events")
 async def post_pi_event(
+    event_id: str = Form(...),
     node_id: str = Form(...),
     event_type: str = Form(...),
     umbrella_id: str | None = Form(None),
@@ -320,12 +360,30 @@ async def post_pi_event(
     image: UploadFile | None = File(None),
     db: Session = Depends(get_db),
 ) -> dict:
+    """Pi event consumer (HTTP fallback; Lambda forwarder also lands here).
+
+    Idempotency: ``event_id`` (UUID generated by Pi) is unique. If the same
+    event_id arrives twice (Lambda retry, network blip), we no-op-return the
+    original.
+    """
+    # Idempotency check up front — cheaper than catching IntegrityError later.
+    existing = db.scalar(select(models.PiEvent).where(models.PiEvent.event_id == event_id))
+    if existing:
+        affected = db.get(models.Umbrella, existing.umbrella_id) if existing.umbrella_id else None
+        return {
+            "event_id": existing.id,
+            "affected_umbrella": umbrella_to_dict(affected) if affected else None,
+            "message": "Duplicate event_id — already processed.",
+            "idempotent": True,
+        }
+
     event_timestamp = parse_timestamp(timestamp)
     event_metadata = parse_metadata(metadata)
     image_url = await storage.save_upload(image, "pi_events") if image else None
     umbrella = find_event_umbrella(db, umbrella_id, session_id)
 
     event = models.PiEvent(
+        event_id=event_id,
         node_id=node_id,
         event_type=event_type,
         umbrella_id=umbrella.id if umbrella else umbrella_id,
@@ -344,7 +402,33 @@ async def post_pi_event(
             session = db.get(models.SessionModel, umbrella.session_id)
             if session:
                 session.status = "umbrella_registered"
-            message = "Umbrella is now visible and protected."
+            # Vision identify gates the protection state.
+            if image_url and umbrella.features and umbrella.features.get("phone_embedding"):
+                gallery = {umbrella.id: umbrella.features["phone_embedding"]}
+                try:
+                    ident = identify_pi_scene(image_url, gallery)
+                    md = dict(umbrella.metadata_json or {})
+                    md["similarity"] = ident["best_match_score"]
+                    md["is_match"] = ident["is_match"]
+                    md["vision_num_detected"] = ident["num_detected"]
+                    umbrella.metadata_json = md
+                    if ident["is_match"]:
+                        umbrella.status = "protected"
+                        message = (
+                            f"Umbrella verified (similarity {ident['best_match_score']:.2f})."
+                        )
+                    else:
+                        umbrella.status = "unverified"
+                        message = (
+                            f"Pi saw an umbrella but similarity {ident['best_match_score']:.2f} "
+                            f"is below threshold {settings.vision_match_threshold:.2f}. "
+                            "Re-position and try again."
+                        )
+                except VisionServiceError as exc:
+                    logger.warning("vision/identify failed for umbrella %s: %s", umbrella.id, exc)
+                    message = "Umbrella visible. Vision verification deferred (service unavailable)."
+            else:
+                message = "Umbrella is now visible. Awaiting vision verification."
         else:
             message = "Passive object_added event saved."
     elif event_type == "object_removed":
@@ -352,8 +436,8 @@ async def post_pi_event(
             umbrella.status = "removed"
             umbrella.removed_time = event_timestamp
             umbrella.last_seen_time = event_timestamp
-            notify_umbrella_removed(umbrella.id)
-            message = "Umbrella marked removed."
+            notify_umbrella_removed(db, umbrella)
+            message = "Umbrella marked removed; owner notified."
         else:
             message = "Unclaimed pickup event saved."
     elif event_type == "umbrella_exit":
@@ -363,7 +447,23 @@ async def post_pi_event(
     else:
         raise HTTPException(status_code=400, detail="Unsupported event_type")
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        # Defense in depth: if a parallel Lambda retry hits the unique constraint
+        # at commit time, treat as idempotent success.
+        db.rollback()
+        existing = db.scalar(select(models.PiEvent).where(models.PiEvent.event_id == event_id))
+        if not existing:
+            raise HTTPException(status_code=500, detail=f"DB integrity error: {exc}") from exc
+        affected = db.get(models.Umbrella, existing.umbrella_id) if existing.umbrella_id else None
+        return {
+            "event_id": existing.id,
+            "affected_umbrella": umbrella_to_dict(affected) if affected else None,
+            "message": "Duplicate event_id (race) — already processed.",
+            "idempotent": True,
+        }
+
     db.refresh(event)
     if umbrella:
         db.refresh(umbrella)
@@ -387,14 +487,28 @@ def dashboard_summary(db: Session = Depends(get_db)) -> dict:
         "total_umbrellas": count(db, select(func.count(models.Umbrella.id))),
         "protected_umbrellas": count(
             db,
-            select(func.count(models.Umbrella.id)).where(models.Umbrella.status.in_(["registered", "visible", "removed"])),
+            select(func.count(models.Umbrella.id)).where(
+                models.Umbrella.status.in_(["registered", "visible", "protected", "removed"])
+            ),
         ),
-        "visible_umbrellas": count(db, select(func.count(models.Umbrella.id)).where(models.Umbrella.status == "visible")),
-        "removed_umbrellas": count(db, select(func.count(models.Umbrella.id)).where(models.Umbrella.status == "removed")),
-        "missing_reports": count(db, select(func.count(models.MissingReport.id)).where(models.MissingReport.status == "open")),
-        "pi_events_today": count(db, select(func.count(models.PiEvent.id)).where(models.PiEvent.timestamp >= today_start)),
-        "basic_mode_count": count(db, select(func.count(models.Umbrella.id)).where(models.Umbrella.protection_mode == "basic")),
-        "enhanced_mode_count": count(db, select(func.count(models.Umbrella.id)).where(models.Umbrella.protection_mode == "enhanced")),
+        "visible_umbrellas": count(
+            db, select(func.count(models.Umbrella.id)).where(models.Umbrella.status == "visible")
+        ),
+        "verified_umbrellas": count(
+            db, select(func.count(models.Umbrella.id)).where(models.Umbrella.status == "protected")
+        ),
+        "removed_umbrellas": count(
+            db, select(func.count(models.Umbrella.id)).where(models.Umbrella.status == "removed")
+        ),
+        "missing_reports": count(
+            db, select(func.count(models.MissingReport.id)).where(models.MissingReport.status == "open")
+        ),
+        "pi_events_today": count(
+            db, select(func.count(models.PiEvent.id)).where(models.PiEvent.timestamp >= today_start)
+        ),
+        "enhanced_mode_count": count(
+            db, select(func.count(models.Umbrella.id)).where(models.Umbrella.protection_mode == "enhanced")
+        ),
     }
 
 
@@ -408,4 +522,3 @@ def dashboard_events(limit: int = 30, db: Session = Depends(get_db)) -> list[dic
 def dashboard_umbrellas(limit: int = 30, db: Session = Depends(get_db)) -> list[dict]:
     umbrellas = db.scalars(select(models.Umbrella).order_by(models.Umbrella.checkin_time.desc()).limit(limit)).all()
     return [umbrella_to_dict(umbrella) for umbrella in umbrellas]
-
