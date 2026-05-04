@@ -49,10 +49,30 @@ PYTHONPATH=backend uvicorn app.main:app --reload
 - `app/main.py`: 所有 API routes 和 MVP business logic 都在這裡，方便新手直接追流程。
 - `app/models.py`: SQLAlchemy database tables，包含 Session、Umbrella、PiEvent、MissingReport。
 - `app/database.py`: 建立 SQLAlchemy engine 和 DB session。
-- `app/config.py`: 從環境變數讀取 `DATABASE_URL`、`UPLOAD_DIR`、`CORS_ORIGINS`。
-- `app/storage.py`: 圖片上傳 storage abstraction，目前是 `LocalStorage`，之後可換 S3。
-- `app/vision_adapter.py`: 後端和 ML/Vision 邏輯的接線層，目前用 mock feature。
+- `app/schemas.py`: Pydantic request models (`SessionCreate`)。
+- `app/config.py`: 從環境變數讀取 DB / upload / CORS / vision service / AWS 設定。
+- `app/storage.py`: 圖片上傳 abstraction：`LocalStorage`（dev）+ `S3Storage`（USE_AWS=true）。
+- `app/vision_adapter.py`: HTTP client to `vision/service.py:8001`，提供 `register_phone_photo` + `identify_pi_scene`。
+- `app/mqtt_publisher.py`: 發 MQTT capture command 到 AWS IoT Core 控制 Pi。
+- `app/notifications.py`: SES email；雨傘被拿走時通知 owner。
 - `app/static_uploads/`: local dev 圖片上傳資料夾。實際圖片會被 `.gitignore` 忽略。
+- `scripts/reset_db.py`: 一鍵 `drop_all + create_all`。Demo 前用（hackathon 不導 Alembic）。
+
+## 環境變數
+
+| Var | Default | 說明 |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql+psycopg://guardianrack:guardianrack@localhost:5432/guardianrack` | Postgres 連線字串 |
+| `UPLOAD_DIR` | `app/static_uploads` | LocalStorage 上傳資料夾 |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗號分隔 |
+| `VISION_SERVICE_URL` | `http://localhost:8001` | vision/service.py 位置 |
+| `VISION_MATCH_THRESHOLD` | `0.75` | CLIP cosine threshold；demo 場域可調到 0.6 |
+| `USE_AWS` | `false` | `true` 時啟用 S3Storage、SES、IoT publish |
+| `AWS_REGION` | `us-east-1` | |
+| `AWS_S3_BUCKET` | `guardianrack-event-images` | S3 bucket name |
+| `CLOUDFRONT_DOMAIN` | (unset) | 設了的話 S3 URL 走 CloudFront |
+| `SES_SENDER_EMAIL` | (unset) | 必須是 SES 已 verify 的 sender |
+| `IOT_TOPIC_PREFIX` | `guardianrack` | 控制/事件 topic 共同前綴 |
 
 ## API 介面
 

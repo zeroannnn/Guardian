@@ -14,7 +14,16 @@ http://localhost:8000
 
 ### POST `/api/sessions`
 
-建立臨時 session。
+建立臨時 session。**自 v1.5 起 `user_name` + `email` 必填**（用於後續 SES 通知）。
+
+Request body:
+
+```json
+{
+  "user_name": "Bread",
+  "email": "bread.takeabread@gmail.com"
+}
+```
 
 Response example:
 
@@ -24,6 +33,8 @@ Response example:
   "created_at": "2026-04-25T11:31:12Z",
   "expires_at": null,
   "status": "created",
+  "user_name": "Bread",
+  "email": "bread.takeabread@gmail.com",
   "phone_photo_url": null,
   "linked_umbrella_id": null,
   "checkin_url": "/checkin",
@@ -56,14 +67,19 @@ Response:
 
 ### POST `/api/sessions/{session_id}/register`
 
-註冊雨傘。手機照片有無都可以。
+註冊雨傘。**v1.5 起需要先上傳手機照片**（沒上傳會回 400）。Backend 會：
+1. 呼叫 `vision/service.py /vision/register` 取得 phone CLIP embedding
+2. 存到 `umbrellas.features.phone_embedding`
+3. 透過 MQTT publish capture command 到 `guardianrack/control/{node_id}/capture` 觸發 Pi 拍照
+
+如果 vision service 不可用會回 503。
 
 Response:
 
 ```json
 {
   "umbrella_id": "umbrella-id",
-  "protection_mode": "basic",
+  "protection_mode": "enhanced",
   "message": "Now place your umbrella in the monitored area."
 }
 ```
@@ -216,14 +232,23 @@ Pi -> AWS IoT Core event topic -> Backend consumer -> Frontend
 
 ### Consumer responsibility
 
-- AWS IoT Core 透過 rule 將事件轉送到 Lambda 或其他 consumer。
+- AWS IoT Core 透過 rule 將事件轉送到 Lambda（`guardianrack-event-forwarder`），Lambda 再 POST 到 backend `/api/pi/events`。
 - Consumer 負責驗證 payload、處理圖片、更新 umbrella 狀態、寫入 `pi_events`。
 - Frontend 只透過 backend HTTP API 讀資料，不直接碰 MQTT。
 
+### Idempotency (v1.5)
+
+- `event_id` 在 `POST /api/pi/events` form 是**必填**（之前 optional）。
+- Backend 對 `pi_events.event_id` 加 unique constraint。重複 `event_id` 回 200 + `idempotent: true` flag，不重建 row。
+- Lambda 失敗 retry 時走得通；同一個 `event_id` 不會產生重複 evidence。
+
+### Deprecated topics
+
+- `nodes/{node_id}/command`（Rose 早期 prototype 用過）**已棄用**。所有 backend → Pi 控制走 `guardianrack/control/{node_id}/{capture,config,restart,upload-url}`。
+
 ### Legacy compatibility
 
-- `POST /api/pi/events` 目前仍存在於 backend codebase，方便 local development 或相容測試。
-- 文件與後續設計以 MQTT contract 為主，不再把這個 HTTP route 當成 Pi 正式整合路徑。
+- `POST /api/pi/events` 仍是 Lambda 轉送的目標 endpoint；同時對 local development / mosquitto fallback 開放。
 
 ## Dashboard
 
@@ -234,11 +259,11 @@ Response fields:
 - `total_umbrellas`
 - `protected_umbrellas`
 - `visible_umbrellas`
+- `verified_umbrellas` （v1.5 新增：CLIP similarity 通過 threshold 的）
 - `removed_umbrellas`
 - `missing_reports`
 - `pi_events_today`
-- `basic_mode_count`
-- `enhanced_mode_count`
+- `enhanced_mode_count` (v1.5: Basic mode 已移除，這個欄位等同 `total_umbrellas - unverified`)
 
 ### GET `/api/dashboard/events`
 
