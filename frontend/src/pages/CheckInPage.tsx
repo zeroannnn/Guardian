@@ -62,6 +62,15 @@ export default function CheckInPage() {
       setUmbrellaId(result.umbrella_id);
       setStep('done');
       setMessage(result.message);
+      // Persist ownership claim so /umbrella/:id can show owner-only actions
+      // even after navigation. Visitors without this localStorage entry get a
+      // read-only view; backend also enforces via X-Session-Id header.
+      try {
+        localStorage.setItem(`grSession_${result.umbrella_id}`, sessionId);
+      } catch {
+        // localStorage disabled (private browsing, etc.) — owner can still act
+        // by going through the in-page flow but won't survive reloads.
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not register umbrella');
     } finally {

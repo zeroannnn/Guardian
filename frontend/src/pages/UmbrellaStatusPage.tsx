@@ -5,11 +5,24 @@ import EventTimeline from '../components/EventTimeline';
 import ImagePreview from '../components/ImagePreview';
 import StatusBadge from '../components/StatusBadge';
 
+function readOwnerSession(umbrellaId: string): string | null {
+  try {
+    return localStorage.getItem(`grSession_${umbrellaId}`);
+  } catch {
+    return null;
+  }
+}
+
 export default function UmbrellaStatusPage() {
   const { id } = useParams();
   const [umbrella, setUmbrella] = useState<Umbrella | null>(null);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const [ownerSessionId, setOwnerSessionId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (id) setOwnerSessionId(readOwnerSession(id));
+  }, [id]);
 
   async function load() {
     if (!id) return;
@@ -26,18 +39,28 @@ export default function UmbrellaStatusPage() {
     return () => window.clearInterval(timer);
   }, [id]);
 
+  const isOwner = !!umbrella && !!ownerSessionId && ownerSessionId === umbrella.session_id;
+
   async function reportMissing() {
-    if (!id) return;
-    await api.reportMissing(id);
-    setMessage('Missing report opened.');
-    await load();
+    if (!id || !ownerSessionId) return;
+    try {
+      await api.reportMissing(id, ownerSessionId);
+      setMessage('Missing report opened.');
+      await load();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Could not file report');
+    }
   }
 
   async function close() {
-    if (!id) return;
-    const result = await api.closeUmbrella(id);
-    setUmbrella(result);
-    setMessage('Umbrella/session closed.');
+    if (!id || !ownerSessionId) return;
+    try {
+      const result = await api.closeUmbrella(id, ownerSessionId);
+      setUmbrella(result);
+      setMessage('Umbrella/session closed.');
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Could not close');
+    }
   }
 
   if (error) return <main className="page"><div className="error-box">{error}</div></main>;
@@ -66,7 +89,14 @@ export default function UmbrellaStatusPage() {
           </div>
         </div>
 
-        {umbrella.status === 'removed' ? (
+        {!isOwner ? (
+          <div className="info-box">
+            You&apos;re viewing as a visitor. Only the original owner&apos;s device (the one that
+            scanned the QR and registered this umbrella) can close or report missing.
+          </div>
+        ) : null}
+
+        {umbrella.status === 'removed' && isOwner ? (
           <div className="warning-panel">
             Your umbrella appears to have been picked up. If this was you, no action is needed.
             <button className="danger-button" onClick={reportMissing}>This wasn&apos;t me</button>
@@ -93,7 +123,9 @@ export default function UmbrellaStatusPage() {
           <ImagePreview src={umbrella.scene_crop_url} label="Pi scene crop" />
         </div>
 
-        <button className="secondary-button" onClick={close}>Close / I got it back</button>
+        {isOwner ? (
+          <button className="secondary-button" onClick={close}>Close / I got it back</button>
+        ) : null}
       </section>
 
       <section className="card">

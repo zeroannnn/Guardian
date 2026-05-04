@@ -4,7 +4,7 @@ from datetime import datetime, time, timezone
 import json
 import logging
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
@@ -150,6 +150,23 @@ def session_to_dict(session: models.SessionModel, umbrella: models.Umbrella | No
         "status_url": f"/umbrella/{umbrella.id}" if umbrella else None,
         "linked_umbrella": umbrella_to_dict(umbrella) if umbrella else None,
     }
+
+
+def assert_owner(umbrella: models.Umbrella, claimed_session_id: str | None) -> None:
+    """Reject the request if the caller doesn't own this umbrella.
+
+    Hackathon-grade access control: the session_id returned by /api/sessions
+    is the bearer credential, sent back as the ``X-Session-Id`` header on
+    owner-only actions. Anyone with the umbrella_id alone (random visitor,
+    /dashboard operator) gets 403.
+    """
+    if not claimed_session_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Owner action: include X-Session-Id header from your /checkin session.",
+        )
+    if claimed_session_id != umbrella.session_id:
+        raise HTTPException(status_code=403, detail="Session does not own this umbrella.")
 
 
 def find_event_umbrella(db: Session, umbrella_id: str | None, session_id: str | None) -> models.Umbrella | None:
@@ -315,8 +332,13 @@ def get_umbrella(umbrella_id: str, db: Session = Depends(get_db)) -> dict:
 
 
 @app.post("/api/umbrellas/{umbrella_id}/report-missing")
-async def report_missing(umbrella_id: str, db: Session = Depends(get_db)) -> dict:
+async def report_missing(
+    umbrella_id: str,
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+    db: Session = Depends(get_db),
+) -> dict:
     umbrella = get_umbrella_or_404(db, umbrella_id)
+    assert_owner(umbrella, x_session_id)
     umbrella.status = "reported_missing"
     report = models.MissingReport(
         umbrella_id=umbrella.id,
@@ -331,8 +353,13 @@ async def report_missing(umbrella_id: str, db: Session = Depends(get_db)) -> dic
 
 
 @app.post("/api/umbrellas/{umbrella_id}/close")
-def close_umbrella(umbrella_id: str, db: Session = Depends(get_db)) -> dict:
+def close_umbrella(
+    umbrella_id: str,
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+    db: Session = Depends(get_db),
+) -> dict:
     umbrella = get_umbrella_or_404(db, umbrella_id)
+    assert_owner(umbrella, x_session_id)
     umbrella.status = "closed"
     session = db.get(models.SessionModel, umbrella.session_id)
     if session:

@@ -90,13 +90,17 @@ export const api = {
       method: 'POST',
     }),
   getUmbrella: (umbrellaId: string) => request<Umbrella>(`/api/umbrellas/${umbrellaId}`),
-  reportMissing: (umbrellaId: string) =>
+  reportMissing: (umbrellaId: string, sessionId: string) =>
     request(`/api/umbrellas/${umbrellaId}/report-missing`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Session-Id': sessionId },
       body: JSON.stringify({ note: 'Reported from owner status page' }),
     }),
-  closeUmbrella: (umbrellaId: string) => request<Umbrella>(`/api/umbrellas/${umbrellaId}/close`, { method: 'POST' }),
+  closeUmbrella: (umbrellaId: string, sessionId: string) =>
+    request<Umbrella>(`/api/umbrellas/${umbrellaId}/close`, {
+      method: 'POST',
+      headers: { 'X-Session-Id': sessionId },
+    }),
   dashboardSummary: () => request<DashboardSummary>('/api/dashboard/summary'),
   dashboardEvents: () => request<PiEvent[]>('/api/dashboard/events'),
   dashboardUmbrellas: () => request<Umbrella[]>('/api/dashboard/umbrellas'),

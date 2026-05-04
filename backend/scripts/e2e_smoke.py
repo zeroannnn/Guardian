@@ -125,8 +125,22 @@ def post_pi_event(client: httpx.Client, *, event_id: str, umbrella_id: str, even
     return r.json()
 
 
-def report_missing(client: httpx.Client, umb: str) -> dict:
-    r = client.post(f"/api/umbrellas/{umb}/report-missing", timeout=10)
+def report_missing(client: httpx.Client, umb: str, session_id: str) -> dict:
+    r = client.post(
+        f"/api/umbrellas/{umb}/report-missing",
+        headers={"X-Session-Id": session_id},
+        timeout=10,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def close_umbrella(client: httpx.Client, umb: str, session_id: str) -> dict:
+    r = client.post(
+        f"/api/umbrellas/{umb}/close",
+        headers={"X-Session-Id": session_id},
+        timeout=10,
+    )
     r.raise_for_status()
     return r.json()
 
@@ -221,8 +235,17 @@ def main() -> int:
         assert_eq("status removed", ur["status"], "removed") or failures.append("status removed")
         assert_true("removed_time set", ur["removed_time"] is not None) or failures.append("removed_time")
 
-        step("Owner clicks This wasn't me")
-        r = report_missing(c, umb_a)
+        step("Owner authorization (X-Session-Id required)")
+        bad = c.post(f"/api/umbrellas/{umb_a}/report-missing")
+        assert_eq("missing X-Session-Id -> 403", bad.status_code, 403) or failures.append("missing X-Session-Id 403")
+        wrong = c.post(
+            f"/api/umbrellas/{umb_a}/report-missing",
+            headers={"X-Session-Id": "not-the-owner"},
+        )
+        assert_eq("wrong X-Session-Id -> 403", wrong.status_code, 403) or failures.append("wrong X-Session-Id 403")
+
+        step("Owner clicks This wasn't me (with valid X-Session-Id)")
+        r = report_missing(c, umb_a, sid_a)
         assert_eq("report status", r["status"], "open") or failures.append("report status")
 
         step("Dashboard summary")
