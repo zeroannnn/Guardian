@@ -169,7 +169,6 @@ export default function CheckInPage() {
               ref={fileInputRef}
               type="file"
               accept="image/*"
-              capture="environment"
               onChange={uploadPhoto}
               disabled={busy || step === 'register'}
             />
