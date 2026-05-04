@@ -31,14 +31,14 @@ export default function DashboardPage() {
     return () => window.clearInterval(timer);
   }, []);
 
-  const cards = summary
+  const cards: Array<[string, number]> = summary
     ? [
         ['Total umbrellas', summary.total_umbrellas],
         ['Visible', summary.visible_umbrellas],
+        ['Verified (CLIP match)', summary.verified_umbrellas],
         ['Removed', summary.removed_umbrellas],
         ['Reported missing', summary.missing_reports],
-        ['Basic mode', summary.basic_mode_count],
-        ['Enhanced mode', summary.enhanced_mode_count],
+        ['Enhanced sessions', summary.enhanced_mode_count],
         ['Events today', summary.pi_events_today],
       ]
     : [];
@@ -79,4 +79,3 @@ export default function DashboardPage() {
     </main>
   );
 }
-

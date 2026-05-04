@@ -3,6 +3,8 @@ export const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:8000'
 export type Session = {
   id: string;
   status: string;
+  user_name?: string | null;
+  email?: string | null;
   phone_photo_url?: string | null;
   linked_umbrella_id?: string | null;
 };
@@ -11,7 +13,7 @@ export type Umbrella = {
   id: string;
   session_id: string;
   status: string;
-  protection_mode: 'basic' | 'enhanced' | string;
+  protection_mode: 'enhanced' | string;
   evidence_sources: string[];
   zone?: string | null;
   owner_photo_url?: string | null;
@@ -26,6 +28,7 @@ export type Umbrella = {
 
 export type PiEvent = {
   id: string;
+  event_id?: string;
   node_id: string;
   event_type: string;
   umbrella_id?: string | null;
@@ -40,11 +43,16 @@ export type DashboardSummary = {
   total_umbrellas: number;
   protected_umbrellas: number;
   visible_umbrellas: number;
+  verified_umbrellas: number;
   removed_umbrellas: number;
   missing_reports: number;
   pi_events_today: number;
-  basic_mode_count: number;
   enhanced_mode_count: number;
+};
+
+export type SessionCreate = {
+  user_name: string;
+  email: string;
 };
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -63,7 +71,12 @@ export function assetUrl(url?: string | null): string | undefined {
 }
 
 export const api = {
-  createSession: () => request<Session>('/api/sessions', { method: 'POST' }),
+  createSession: (body: SessionCreate) =>
+    request<Session>('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   uploadPhoto: (sessionId: string, file: File) => {
     const data = new FormData();
     data.append('file', file);
@@ -88,4 +101,3 @@ export const api = {
   dashboardEvents: () => request<PiEvent[]>('/api/dashboard/events'),
   dashboardUmbrellas: () => request<Umbrella[]>('/api/dashboard/umbrellas'),
 };
-

@@ -43,6 +43,12 @@ export default function UmbrellaStatusPage() {
   if (error) return <main className="page"><div className="error-box">{error}</div></main>;
   if (!umbrella) return <main className="page"><p>Loading umbrella...</p></main>;
 
+  const isAlarmed = umbrella.status === 'removed' || umbrella.status === 'reported_missing';
+  const isVerified = umbrella.status === 'protected';
+  const similarity = typeof umbrella.metadata?.similarity === 'number'
+    ? (umbrella.metadata.similarity as number)
+    : null;
+
   return (
     <main className="page">
       <section className="card">
@@ -52,10 +58,10 @@ export default function UmbrellaStatusPage() {
             <h1>Umbrella {umbrella.id.slice(0, 8)}</h1>
           </div>
           <div className="badge-stack">
-            <StatusBadge status={umbrella.status} tone={umbrella.status === 'removed' || umbrella.status === 'reported_missing' ? 'danger' : 'neutral'} />
+            <StatusBadge status={umbrella.status} tone={isAlarmed ? 'danger' : 'neutral'} />
             <StatusBadge
-              status={umbrella.protection_mode === 'enhanced' ? 'Enhanced: phone + Pi multi-modal' : 'Basic: Pi camera only'}
-              tone={umbrella.protection_mode === 'enhanced' ? 'enhanced' : 'basic'}
+              status={isVerified ? 'Verified by CLIP match' : 'Enhanced: phone + Pi multi-modal'}
+              tone="enhanced"
             />
           </div>
         </div>
@@ -63,7 +69,7 @@ export default function UmbrellaStatusPage() {
         {umbrella.status === 'removed' ? (
           <div className="warning-panel">
             Your umbrella appears to have been picked up. If this was you, no action is needed.
-            <button className="danger-button" onClick={reportMissing}>This wasn't me</button>
+            <button className="danger-button" onClick={reportMissing}>This wasn&apos;t me</button>
           </div>
         ) : null}
 
@@ -74,6 +80,12 @@ export default function UmbrellaStatusPage() {
           <div><strong>Zone</strong><p>{umbrella.zone ?? 'pending'}</p></div>
           <div><strong>Check-in time</strong><p>{new Date(umbrella.checkin_time).toLocaleString()}</p></div>
           <div><strong>Removed time</strong><p>{umbrella.removed_time ? new Date(umbrella.removed_time).toLocaleString() : 'n/a'}</p></div>
+          {similarity !== null ? (
+            <div>
+              <strong>CLIP similarity</strong>
+              <p>{similarity.toFixed(3)} {isVerified ? '(verified)' : '(below threshold)'}</p>
+            </div>
+          ) : null}
         </div>
 
         <div className="image-grid">
@@ -91,4 +103,3 @@ export default function UmbrellaStatusPage() {
     </main>
   );
 }
-

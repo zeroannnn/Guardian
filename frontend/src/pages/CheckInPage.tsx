@@ -3,22 +3,32 @@ import { Link } from 'react-router-dom';
 import { api, assetUrl } from '../api';
 import StatusBadge from '../components/StatusBadge';
 
+type Step = 'identity' | 'photo' | 'register' | 'done';
+
 export default function CheckInPage() {
+  const [step, setStep] = useState<Step>('identity');
+  const [userName, setUserName] = useState('');
+  const [email, setEmail] = useState('');
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [phonePhotoUrl, setPhonePhotoUrl] = useState<string | null>(null);
-  const [mode, setMode] = useState<'basic' | 'enhanced' | null>(null);
   const [umbrellaId, setUmbrellaId] = useState<string | null>(null);
   const [message, setMessage] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>('');
 
-  async function startSession() {
+  async function startSession(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!userName.trim() || !email.trim()) {
+      setError('Name and email are both required so we can alert you when the umbrella is moved.');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
-      const session = await api.createSession();
+      const session = await api.createSession({ user_name: userName.trim(), email: email.trim() });
       setSessionId(session.id);
-      setMessage('Session created. Add an optional phone photo or continue with Basic Protection.');
+      setStep('photo');
+      setMessage('Snap a close-up of your umbrella so the Pi camera can verify it.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create session');
     } finally {
@@ -34,8 +44,8 @@ export default function CheckInPage() {
     try {
       const result = await api.uploadPhoto(sessionId, file);
       setPhonePhotoUrl(result.phone_photo_url);
-      setMode('enhanced');
-      setMessage('Enhanced protection enabled. Place the umbrella after registration.');
+      setStep('register');
+      setMessage('Photo saved. Tap "Register umbrella" to lock in protection.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not upload photo');
     } finally {
@@ -50,7 +60,7 @@ export default function CheckInPage() {
     try {
       const result = await api.registerUmbrella(sessionId);
       setUmbrellaId(result.umbrella_id);
-      setMode(result.protection_mode === 'enhanced' ? 'enhanced' : 'basic');
+      setStep('done');
       setMessage(result.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not register umbrella');
@@ -65,39 +75,86 @@ export default function CheckInPage() {
         <p className="eyebrow">University library entrance</p>
         <h1>Protect an unattended umbrella in under a minute.</h1>
         <p className="lead">
-          Scan the QR code, choose Basic or Enhanced protection, then place the umbrella in the monitored area.
+          Scan the QR code, snap a photo, and place the umbrella in the monitored zone. We&apos;ll email
+          you the moment someone touches it.
         </p>
-        <button className="primary-button" onClick={startSession} disabled={busy || Boolean(sessionId)}>
-          Protect my umbrella
-        </button>
+        <p className="muted">
+          GuardianRack doesn&apos;t physically prevent theft. We give you forensic evidence + a
+          real-time alert so you can react before your umbrella leaves the area.
+        </p>
       </section>
 
       <section className="card flow-card">
         <h2>Check-in flow</h2>
         {error ? <div className="error-box">{error}</div> : null}
-        {sessionId ? <p className="mono">session_id: {sessionId}</p> : <p className="muted">Create a session to start.</p>}
 
-        {sessionId ? (
+        {step === 'identity' ? (
+          <form onSubmit={startSession} className="stack">
+            <label>
+              Your name
+              <input
+                type="text"
+                value={userName}
+                onChange={(e) => setUserName(e.target.value)}
+                placeholder="Bread"
+                required
+                disabled={busy}
+              />
+            </label>
+            <label>
+              Email
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                required
+                disabled={busy}
+              />
+            </label>
+            <p className="muted">
+              We use your email only to send a single alert if your umbrella gets moved.
+            </p>
+            <button className="primary-button" type="submit" disabled={busy}>
+              Protect my umbrella
+            </button>
+          </form>
+        ) : null}
+
+        {sessionId ? <p className="mono">session_id: {sessionId}</p> : null}
+
+        {step === 'photo' || step === 'register' ? (
+          <div className="upload-box">
+            <strong>Step 2: snap a close-up of your umbrella.</strong>
+            <p className="muted">
+              We compare it against the Pi camera view to confirm ownership. Without a photo we can
+              only see &quot;an umbrella&quot; in your zone — not yours specifically.
+            </p>
+            <input
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={uploadPhoto}
+              disabled={busy || step === 'register'}
+            />
+          </div>
+        ) : null}
+        {phonePhotoUrl ? <img className="wide-preview" src={assetUrl(phonePhotoUrl)} alt="Phone upload preview" /> : null}
+
+        {step === 'register' || step === 'done' ? (
           <>
-            <div className="upload-box">
-              <strong>Optional: take a close-up photo for stronger protection.</strong>
-              <p className="muted">Enhanced mode stores phone evidence and later fuses it with Pi scene evidence.</p>
-              <input type="file" accept="image/*" capture="environment" onChange={uploadPhoto} disabled={busy || Boolean(umbrellaId)} />
-            </div>
-            {phonePhotoUrl ? <img className="wide-preview" src={assetUrl(phonePhotoUrl)} alt="Phone upload preview" /> : null}
-            {mode === 'enhanced' ? <StatusBadge status="Enhanced protection enabled: phone + Pi multi-modal" tone="enhanced" /> : null}
-            {mode === 'basic' || (!phonePhotoUrl && sessionId) ? <StatusBadge status="Basic protection: Pi camera only" tone="basic" /> : null}
-            <button className="primary-button" onClick={register} disabled={busy || Boolean(umbrellaId)}>
-              Register umbrella
+            <StatusBadge status="Enhanced protection: phone + Pi multi-modal" tone="enhanced" />
+            <button className="primary-button" onClick={register} disabled={busy || step === 'done'}>
+              {step === 'done' ? 'Registered' : 'Register umbrella'}
             </button>
           </>
         ) : null}
 
         {message ? <div className="info-box">{message}</div> : null}
+
         {umbrellaId ? (
           <div className="success-panel">
             <p className="mono">umbrella_id: {umbrellaId}</p>
-            <p>protection_mode: {mode}</p>
             <Link className="primary-link" to={`/umbrella/${umbrellaId}`}>Open umbrella status</Link>
           </div>
         ) : null}
@@ -105,4 +162,3 @@ export default function CheckInPage() {
     </main>
   );
 }
-
