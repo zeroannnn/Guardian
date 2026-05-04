@@ -18,6 +18,7 @@ from app.mqtt_publisher import publish_capture
 from app.notifications import notify_umbrella_removed
 from app.storage import storage
 from app.vision_adapter import (
+    VisionNoDetection,
     VisionServiceError,
     identify_pi_scene,
     register_phone_photo,
@@ -289,12 +290,18 @@ def register_umbrella(session_id: str, db: Session = Depends(get_db)) -> dict:
 
     try:
         register_result = register_phone_photo(session.phone_photo_url)
+    except VisionNoDetection as exc:
+        # User-fixable: photo lacks a detectable umbrella. Surface vision's
+        # detail message verbatim so the frontend can show a clear retake hint.
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except VisionServiceError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail=f"Vision register failed: {exc}") from exc
 
     umbrella.features = {
         "phone_embedding": register_result.get("embedding"),
+        "phone_hsv_histogram": register_result.get("hsv_histogram"),
         "model_version": register_result.get("model_version"),
         "used_fallback": register_result.get("used_fallback", False),
     }
@@ -432,11 +439,28 @@ async def post_pi_event(
             # Vision identify gates the protection state.
             if image_url and umbrella.features and umbrella.features.get("phone_embedding"):
                 gallery = {umbrella.id: umbrella.features["phone_embedding"]}
+                # Plan A: when an HSV histogram was captured at register time,
+                # ship it to the vision service so the secondary cue can break
+                # ties in the CLIP ambiguity band. Old umbrellas registered
+                # before Plan A simply won't have a histogram and degrade to
+                # plain CLIP cosine — back-compat is automatic.
+                gallery_features: dict[str, dict[str, list[float]]] | None = None
+                phone_hsv = umbrella.features.get("phone_hsv_histogram")
+                if phone_hsv:
+                    gallery_features = {
+                        umbrella.id: {
+                            "embedding": umbrella.features["phone_embedding"],
+                            "hsv_histogram": phone_hsv,
+                        }
+                    }
                 try:
-                    ident = identify_pi_scene(image_url, gallery)
+                    ident = identify_pi_scene(
+                        image_url, gallery, gallery_features=gallery_features,
+                    )
                     md = dict(umbrella.metadata_json or {})
                     md["similarity"] = ident["best_match_score"]
                     md["is_match"] = ident["is_match"]
+                    md["secondary_score"] = ident.get("secondary_score", 0.0)
                     md["vision_num_detected"] = ident["num_detected"]
                     umbrella.metadata_json = md
                     if ident["is_match"]:

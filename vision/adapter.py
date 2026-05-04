@@ -50,6 +50,7 @@ def _register_to_response(result: RegisterResult) -> RegisterResponse:
     return RegisterResponse(
         success=True,
         embedding=[float(value) for value in result.embedding],
+        hsv_histogram=[float(value) for value in result.hsv_histogram],
         detection=_detection_to_out(result.detection),
         used_fallback=bool(result.used_fallback),
         latency_ms=float(result.latency_ms),
@@ -69,6 +70,7 @@ def _scan_to_response(result: ScanResult) -> ScanResponse:
                 confidence=round(float(det.confidence), 4),
                 class_id=int(det.class_id),
                 embedding=[float(value) for value in umbrella.embedding],
+                hsv_histogram=[float(value) for value in umbrella.hsv_histogram],
             )
         )
 
@@ -96,9 +98,11 @@ def _identify_to_response(result: ScanResult, threshold: float) -> IdentifyRespo
                 detection_confidence=round(float(det.confidence), 4),
                 class_id=int(det.class_id),
                 embedding=[float(value) for value in umbrella.embedding],
+                hsv_histogram=[float(value) for value in umbrella.hsv_histogram],
                 best_match_id=best_id,
                 best_match_score=round(best_score, 4),
-                is_match=best_id is not None and best_score >= threshold,
+                secondary_score=round(float(umbrella.secondary_score), 4),
+                is_match=best_id is not None,
                 all_matches=[
                     MatchOut(id=match_id, score=round(float(score), 4))
                     for match_id, score in umbrella.all_matches
@@ -144,13 +148,15 @@ def scan_image(image_path: str) -> ScanResponse:
 def identify_image(
     image_path: str,
     gallery: dict[str, list[float]],
-    threshold: float = 0.75,
+    threshold: float = 0.55,
+    gallery_features: dict[str, dict[str, list[float]]] | None = None,
 ) -> IdentifyResponse:
     pipe = get_pipeline()
     result = pipe.scan_and_identify(
         _validate_image_path(image_path),
         gallery,
         threshold=threshold,
+        gallery_features=gallery_features,
     )
     return _identify_to_response(result, threshold)
 
@@ -179,9 +185,10 @@ def scan_image_dict(image_path: str) -> dict[str, Any]:
 def identify_image_dict(
     image_path: str,
     gallery: dict[str, list[float]],
-    threshold: float = 0.75,
+    threshold: float = 0.55,
+    gallery_features: dict[str, dict[str, list[float]]] | None = None,
 ) -> dict[str, Any]:
-    return identify_image(image_path, gallery, threshold).model_dump()
+    return identify_image(image_path, gallery, threshold, gallery_features).model_dump()
 
 
 def compare_images_dict(image_path_a: str, image_path_b: str) -> dict[str, Any]:

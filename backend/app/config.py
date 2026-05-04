@@ -42,7 +42,13 @@ class Settings:
         self.cors_origins = [origin.strip() for origin in origins.split(",") if origin.strip()]
 
         self.vision_service_url = os.getenv("VISION_SERVICE_URL", "http://localhost:8001").rstrip("/")
-        self.vision_match_threshold = float(os.getenv("VISION_MATCH_THRESHOLD", "0.75"))
+        # Plan A: 0.55 default reflects the operator-reported "same instance,
+        # different crop/lighting" floor for CLIP ViT-B/32. The HSV histogram
+        # secondary cue resolves false positives in the [0.45, 0.70] band, so
+        # a lower base threshold trades raw FAR for higher recall on real
+        # phone-vs-rack pairs. Tune via env once per-deployment data exists —
+        # see vision/scripts/clip/calibrate_threshold.py.
+        self.vision_match_threshold = float(os.getenv("VISION_MATCH_THRESHOLD", "0.55"))
 
         self.use_aws = _env_bool("USE_AWS", False)
         self.aws_region = os.getenv("AWS_REGION", "us-east-1")

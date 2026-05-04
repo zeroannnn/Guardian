@@ -177,6 +177,8 @@ def main() -> int:
         assert_eq("evidence_sources at register", umb["evidence_sources"], ["phone_photo"]) or failures.append("evidence at register")
         emb = feat.get("phone_embedding") or []
         assert_true("phone_embedding stored", len(emb) == 512, f"dim={len(emb)}") or failures.append("embedding dim")
+        hsv = feat.get("phone_hsv_histogram") or []
+        assert_true("phone_hsv_histogram stored", len(hsv) == 1024, f"dim={len(hsv)}") or failures.append("hsv dim")
         assert_eq("model_version", feat.get("model_version"), "yolo11s+clip-vit-b32") or failures.append("model_version")
         assert_eq("used_fallback", feat.get("used_fallback"), False) or failures.append("used_fallback")
 
