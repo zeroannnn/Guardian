@@ -1,6 +1,6 @@
-import { ChangeEvent, useState } from 'react';
+import { ChangeEvent, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, assetUrl } from '../api';
+import { api, ApiError, assetUrl } from '../api';
 import StatusBadge from '../components/StatusBadge';
 
 type Step = 'identity' | 'photo' | 'register' | 'done';
@@ -15,6 +15,21 @@ export default function CheckInPage() {
   const [message, setMessage] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  function pickAnotherPhoto() {
+    setError('');
+    setMessage('Pick a different photo. Tip: clean background, good lighting, umbrella fills most of the frame.');
+    setPhonePhotoUrl(null);
+    setStep('photo');
+    // Clear the previous file so picking the same one re-fires onChange.
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+      // open the picker right away on mobile so the user doesn't have to hunt
+      // for the tiny "Choose File" control
+      fileInputRef.current.click();
+    }
+  }
 
   async function startSession(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -72,7 +87,18 @@ export default function CheckInPage() {
         // by going through the in-page flow but won't survive reloads.
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not register umbrella');
+      const apiErr = err instanceof ApiError ? err : null;
+      setError(apiErr?.message ?? (err instanceof Error ? err.message : 'Could not register umbrella'));
+      // 400 = user-fixable (no umbrella detected, photo issue). Drop back to
+      // the photo step so the file input re-enables and they can retry. Other
+      // errors (503 vision down, 500) leave them on the register step so a
+      // simple retry tap is enough.
+      if (apiErr?.status === 400) {
+        setPhonePhotoUrl(null);
+        setStep('photo');
+        setMessage('');
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
     } finally {
       setBusy(false);
     }
@@ -140,6 +166,7 @@ export default function CheckInPage() {
               only see &quot;an umbrella&quot; in your zone — not yours specifically.
             </p>
             <input
+              ref={fileInputRef}
               type="file"
               accept="image/*"
               capture="environment"
@@ -156,7 +183,28 @@ export default function CheckInPage() {
             <button className="primary-button" onClick={register} disabled={busy || step === 'done'}>
               {step === 'done' ? 'Registered' : 'Register umbrella'}
             </button>
+            {step === 'register' ? (
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={pickAnotherPhoto}
+                disabled={busy}
+              >
+                Pick a different photo
+              </button>
+            ) : null}
           </>
+        ) : null}
+
+        {step === 'photo' && error ? (
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={pickAnotherPhoto}
+            disabled={busy}
+          >
+            Try another photo
+          </button>
         ) : null}
 
         {message ? <div className="info-box">{message}</div> : null}

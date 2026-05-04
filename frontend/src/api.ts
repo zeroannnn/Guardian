@@ -55,11 +55,30 @@ export type SessionCreate = {
   email: string;
 };
 
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+    this.name = 'ApiError';
+  }
+}
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, options);
   if (!response.ok) {
     const text = await response.text();
-    throw new Error(text || `Request failed: ${response.status}`);
+    let message = text || `Request failed: ${response.status}`;
+    // FastAPI errors come back as {"detail": "..."} — surface just the detail.
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed.detail === 'string') {
+        message = parsed.detail;
+      }
+    } catch {
+      // not JSON, leave message as-is
+    }
+    throw new ApiError(response.status, message);
   }
   return response.json() as Promise<T>;
 }

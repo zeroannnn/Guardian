@@ -37,6 +37,7 @@ AMBIGUITY_HI = 0.70                # above this cosine: match without secondary 
 FUSE_WEIGHT_CLIP = 0.7             # in the ambiguity band: 0.7*clip + 0.3*hist
 FUSE_WEIGHT_HIST = 0.3
 RETRY_CONF_FACTOR = 0.5            # YOLO retry confidence on the first miss
+HIRES_IMGSZ = 1280                 # detection-escalation imgsz when default 640 misses
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "vision/configs.yaml"
@@ -176,11 +177,24 @@ class UmbrellaPipeline:
         )
         return image.crop(crop_box)
 
-    def _detect_all(self, image: Image.Image, conf: float | None = None) -> list[Detection]:
+    def _detect_all(
+        self,
+        image: Image.Image,
+        conf: float | None = None,
+        imgsz: int | None = None,
+        augment: bool = False,
+    ) -> list[Detection]:
         """Run YOLO and return all detections sorted by confidence."""
-        results = self.yolo.predict(
-            source=image, conf=conf if conf is not None else self.yolo_conf, verbose=False,
-        )
+        kwargs: dict[str, Any] = {
+            "source": image,
+            "conf": conf if conf is not None else self.yolo_conf,
+            "verbose": False,
+        }
+        if imgsz is not None:
+            kwargs["imgsz"] = imgsz
+        if augment:
+            kwargs["augment"] = True
+        results = self.yolo.predict(**kwargs)
         detections: list[Detection] = []
         for result in results:
             if result.boxes is None or len(result.boxes) == 0:
@@ -196,17 +210,35 @@ class UmbrellaPipeline:
         return detections
 
     def _detect_with_retry(self, image: Image.Image) -> list[Detection]:
-        """Detect at default conf; on miss, retry once at half conf before giving up.
+        """Detect at default size; on miss, escalate to high-res + TTA augment.
 
-        Operator-reported pattern from the umbrella research notes — a small
-        confidence drop frequently rescues "umbrella partially folded / poor
-        lighting" misses without flooding the result with false positives.
+        Order of attempts:
+          1. default conf + default imgsz=640 (fast path, hits ~95% of well-
+             framed Pi rack scenes)
+          2. default conf + imgsz=HIRES_IMGSZ + augment=True (high-resolution
+             phone photos: 1215x1620 portrait gets letterboxed to ~640x853 at
+             default size, shrinking a folded umbrella below the kaggle-fine-
+             tuned model's recall threshold; empirically lifts conf from 0
+             to ~0.68 on indoor-black-umbrella photos)
+          3. half conf + HIRES_IMGSZ + augment=True (last-resort low-contrast
+             salvage before strict mode raises)
+
+        The escalation only fires when the cheap path returns 0 detections,
+        so happy-path latency is unchanged. See docs/research-umbrella-cv-
+        best-practices.md §1 + manual probe 2026-05-04 (IMG_2808 / IMG_2809).
         """
         detections = self._detect_all(image)
         if detections:
             return detections
+        # Escalation 1: bump resolution + TTA, keep default confidence.
+        detections = self._detect_all(image, imgsz=HIRES_IMGSZ, augment=True)
+        if detections:
+            return detections
+        # Escalation 2: half confidence at high resolution + TTA. Last chance.
         retry_conf = max(0.05, self.yolo_conf * RETRY_CONF_FACTOR)
-        return self._detect_all(image, conf=retry_conf)
+        return self._detect_all(
+            image, conf=retry_conf, imgsz=HIRES_IMGSZ, augment=True,
+        )
 
     def _encode_with_tta(self, crop: Image.Image) -> list[float]:
         """Plan A item 2: average CLIP embedding across light TTA variants.
