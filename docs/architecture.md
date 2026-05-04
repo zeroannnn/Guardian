@@ -1,137 +1,190 @@
 # 系統架構
 
-這份文件說明 GuardianRack 的整體資料流和各 team 的責任邊界。
+GuardianRack v1.5 的整體資料流、狀態機、模組責任。
 
 ## 一句話版本
 
-GuardianRack 讓使用者用手機建立雨傘保護 session，Raspberry Pi camera node 回報雨傘放置和移除事件，backend 儲存 session、umbrella、image evidence、event，frontend 顯示使用者狀態和 dashboard。
+GuardianRack 不防止偷竊；它**保留 forensic evidence**（手機照片 + Pi 場景 crop + CLIP 相似度）並**第一時間通知 owner**（AWS SNS email），讓 owner 自己決定回報遺失還是已拿回。
 
 ## 架構圖
 
 ```text
-使用者手機
-  /checkin
-  optional phone photo
-        |
-        v
-Frontend React/Vite
-        |
-        v
-Backend FastAPI  --------------------> PostgreSQL
-        |                                  |
-        |                                  +-- sessions
-        |                                  +-- umbrellas
-        |                                  +-- pi_events
-        |                                  +-- missing_reports
-        |
-        +-- LocalStorage /uploads
-        |
-        +-- vision_adapter mock features
-        ^
-        |
-Lambda / MQTT consumer
-        ^
-        |
-AWS IoT Core
-        ^
-        |
-Pi client / Raspberry Pi camera node
-  object_added
-  object_removed
-  umbrella_exit
-  heartbeat
+┌─ Phone (owner) ─────────────┐    ┌─ Laptop (operator) ────┐
+│  /checkin                   │    │  /dashboard            │
+│  /umbrella/:id              │    │   summary cards        │
+│  + localStorage credential  │    │   recent umbrellas     │
+└──────┬──────────────────────┘    │   event timeline       │
+       │                            └────────┬───────────────┘
+       │ HTTPS (HTTP local dev)              │
+       ↓                                     ↓
+   ┌── React + Vite frontend (VITE_API_BASE) ───┐
+   │   X-Session-Id header on owner-only ops    │
+   ↓                                             │
+┌─ FastAPI backend (port 8000) ────────────────────┐
+│  ├── SQLite (dev) / RDS Postgres (prod)          │
+│  ├── LocalStorage (dev) / S3Storage (USE_AWS=true)│
+│  ├── vision_adapter ──── httpx ──→ vision service │
+│  ├── mqtt_publisher ──── boto3 ──→ AWS IoT control│
+│  ├── notifications  ──── boto3 ──→ AWS SNS publish│
+│  └── /api/pi/events (HTTP entry from Lambda)     │
+└────────────┬────────────────────────────────────┬┘
+             │                                    │
+             │ POST multipart                     │ SNS email
+             │ from Lambda forwarder              ↓
+             │                              [owner inbox]
+   ┌─────────┴──────────────────────────────┐
+   │ AWS IoT Core (us-east-1)               │
+   │  ├── topic guardianrack/pi/+/events    │
+   │  │     ↓ IoT Rule                      │
+   │  │     → Lambda guardianrack-event-    │
+   │  │       forwarder                     │
+   │  │       (multipart POST → backend)    │
+   │  │       errorAction → SQS DLQ         │
+   │  ├── topic guardianrack/control/+/     │
+   │  │   upload-request → Lambda mints     │
+   │  │   presigned PUT URL → upload-url    │
+   │  └── topic guardianrack/control/{node} │
+   │      /capture (backend → Pi)           │
+   │  ✓ S3 bucket guardianrack-event-images │
+   │  ✓ SNS topic guardianrack-umbrella-    │
+   │    alerts (email subscribers)          │
+   └────────────────────────────────────────┘
+                          ↑
+                          │ MQTT mTLS
+                          │
+                ┌─────────┴────────────┐
+                │  Pi camera node      │
+                │  (real Pi or         │
+                │   simulator script)  │
+                │  publishes events    │
+                │  + handles capture   │
+                │  + S3 presigned PUT  │
+                └──────────────────────┘
 ```
 
-## Protection modes
+## 狀態機（umbrella.status）
 
-Basic Protection Mode:
+```text
+                    register + photo
+                    + vision/register
+   [no umbrella] ────────────────────→  registered
+                                            │
+                              Pi object_added
+                              + CLIP similarity ≥ threshold
+                                            ↓
+                                       protected ──┐
+                                            │      │
+                          (re-detected, sim│      │
+                           below threshold)│      │
+                                            ↓      │
+                                       unverified  │
+                                            │      │
+                                Pi object_removed  │
+                                            ↓ ←────┘
+                                         removed
+                                            │
+                                            │ ──── SNS email to owner
+                                            │
+                            ┌───────────────┴────────────────┐
+                            │ owner: "This wasn't me"        │
+                            │   (X-Session-Id required)      │
+                            │            ↓                   │
+                            │      reported_missing          │
+                            │      + MissingReport row       │
+                            │                                │
+                            │ owner: "Close / I got it back" │
+                            │   (X-Session-Id required)      │
+                            │            ↓                   │
+                            │          closed                │
+                            └────────────────────────────────┘
+```
 
-- 使用者建立 session。
-- 使用者不提供手機照片。
-- 使用者註冊雨傘。
-- Pi camera 回報 `object_added`。
-- Backend 以 Pi evidence 建立保護資料。
-- `evidence_sources = ["pi_camera"]`。
+`closed` 跟 `reported_missing` 互斥；都是 owner-driven 終端狀態。`removed` 是 system 自動進入的中間狀態（傘已不見、等 owner 反應）。
 
-Enhanced Protection Mode:
+## 資料表 (PostgreSQL / SQLite via SQLAlchemy)
 
-- 使用者建立 session。
-- 使用者上傳手機近照。
-- 使用者註冊雨傘。
-- Pi camera 回報 `object_added`。
-- Backend 融合 phone photo + Pi scene crop。
-- `evidence_sources = ["phone_photo", "pi_camera"]`。
+```text
+sessions ── 1:1 ── umbrellas ── 1:N ── pi_events
+                       │
+                       └─ 1:N ── missing_reports
+```
 
-## 各模組責任
+| Table | 主要欄位 |
+|---|---|
+| `sessions` | id, user_name, email, status, phone_photo_url, linked_umbrella_id |
+| `umbrellas` | id, session_id, status, protection_mode (= "enhanced"), evidence_sources, zone, owner_photo_url, scene_crop_url, features (CLIP embedding JSON), metadata (similarity, is_match) |
+| `pi_events` | id, **event_id (UNIQUE)**, node_id, event_type, umbrella_id, session_id, zone, timestamp, image_url |
+| `missing_reports` | id, umbrella_id, session_id, status, note |
 
-Backend / Cloud:
+`pi_events.event_id` 是 Pi-side UUID，用 unique constraint 做 idempotency —  Lambda retry / 重複 publish 不會生重複 row。
 
-- API contract。
-- Database models。
-- Session / umbrella / event state transitions。
-- Image storage abstraction。
-- Notification mock。
-- 最終成果還需要 RDS、S3、secrets、deployment、migration、logging。
+## 模組責任
 
-Frontend:
+### Backend / Cloud
+- API contract（`docs/api-contract.md`）
+- Session / umbrella / event 狀態轉換
+- Owner authorization (`X-Session-Id`)
+- vision/service.py HTTP 接線（`vision_adapter.py`）
+- AWS IoT Core publish 控制 Pi（`mqtt_publisher.py`）
+- AWS SNS email alert（`notifications.py`）
+- LocalStorage / S3Storage abstraction
 
-- 使用者 check-in flow。
-- 雨傘狀態頁。
-- Dashboard demo view。
-- 呼叫 backend API。
-- 最終成果還需要更完整的手機 UX、dashboard storytelling、錯誤狀態。
+### Frontend
+- `/checkin`：name + email + photo + register flow
+- `/umbrella/:id`：owner 看狀態；localStorage credential 控制 close / report 按鈕
+- `/dashboard`：operator overview，無 owner-only 動作
 
-Pi client:
+### Pi client (az 的 framework)
+- 訂閱 `guardianrack/control/{node_id}/{capture,config,restart,upload-url}`
+- 收到 capture 命令後拍照（rpicam-still 或 simulator）
+- publish 事件到 `guardianrack/pi/{node_id}/events`
+- Image transfer 三種模式：
+  - `inline_base64`（< 64 KB）
+  - `metadata_only`（無圖）
+  - `s3_presigned`（先 publish upload-request 拿 PUT URL，HTTPS PUT，event 帶 `s3_key`）
 
-- 目前模擬 Raspberry Pi camera node。
-- 最終成果應演進成 real Pi node reference client。
-- 發布 MQTT payload 到 AWS IoT Core。
-- 上傳 event image 和 metadata，正式環境優先用 S3 URL 或 pre-signed upload。
-- 處理 camera capture、edge event detection、heartbeat、retry。
+### Vision (GTcoding)
+- FastAPI service on port 8001
+- YOLO11s detection + CLIP ViT-B/32 encoder
+- Endpoints: `/vision/{register,scan,identify,compare}`
+- Contract 定在 `vision/api_models.py`，**backend 不直接 import torch / ultralytics**
 
-Vision:
-
-- 影像 feature extraction。
-- 圖片相似度。
-- frame difference。
-- 後續可替換成更完整的 CV/ML pipeline。
-- 最終成果需要模型選型、資料收集、標註、評估，並和 Pi / backend 對接。
-
-Integration / Docs:
-
-- 維護 API contract。
-- 維護 demo flow。
-- 管理 sample data / sample images。
-- 確認各模組改動後文件同步。
+### Infra (bread, infra/)
+- `deploy.py` idempotent deploy（S3 + SQS DLQ + Lambda + IoT Rules + SNS topic + email subs）
+- `teardown.py` 對應清掉
+- voclabs constraints 處理（用 LabRole、SES → SNS pivot、區域限 us-east-1）
 
 ## Ownership Table
 
-| Area | Primary owner | Must coordinate with |
-| --- | --- | --- |
-| API contract | Backend / Cloud | Frontend, Pi, Integration |
+| Area | Primary owner | Coordinates with |
+|---|---|---|
+| API contract | Backend (bread) | Frontend, Pi, Vision |
 | Owner check-in UI | Frontend | Backend |
 | Dashboard storytelling | Frontend | Backend, Integration |
-| Pi event upload | Pi / AIoT | Backend |
-| Camera capture / edge trigger | Pi / AIoT | ML/Vision |
-| Feature extraction / matching | ML/Vision | Pi / AIoT, Backend |
-| Multi-modal verification | ML/Vision | Backend, Frontend |
-| AWS deployment | Backend / Cloud | Integration |
-| Demo script | Integration / Docs | All teams |
+| Pi event upload | Pi (az) | Backend |
+| Camera capture / control commands | Pi (az) | Backend |
+| Vision pipeline | ML/Vision (GTcoding) | Backend |
+| AWS deployment (cloud-side) | Backend (bread) | All |
+| Owner auth model | Backend (bread) | Frontend |
+| Demo storytelling / video | Integration (bread) | All |
 
 ## 重要設計決策
 
-- 手機照片是 optional，不是必填。
-- Backend 不直接依賴 heavy ML package。
-- 圖片 storage 透過 abstraction，local dev 用 filesystem，AWS 可換 S3。
-- Database local 用 PostgreSQL，AWS 可換 RDS。
-- Pi event 的主要整合介面是 AWS IoT Core MQTT。
-- Web app 仍透過 HTTP API 與 backend 溝通。
-- MQTT 訊息應經由 IoT rule、Lambda 或 consumer 寫入資料庫與儲存層。
+- **Drop Basic mode** —  v1.5 起 phone photo 必填。`evidence_sources=["pi_camera"]` 沒 ReID 意義，halve test matrix。
+- **Backend 不直接 import heavy ML** —  全走 `vision/service.py` HTTP，backend 啟動 < 1 秒。
+- **Idempotency 在 Postgres 層** —  `pi_events.event_id` UNIQUE constraint，足夠 demo scale，不引入 DynamoDB Powertools。
+- **Image transfer：preferred = S3 presigned PUT** —  inline_base64 留 < 64 KB 的 fallback；metadata_only 給 link-only 場景。MQTT 訊息上限 128 KB 不切 chunk。
+- **Owner credential = session_id-as-bearer**（傳在 `X-Session-Id` header）—  hackathon-grade auth，足夠 demo；production 應升級到 magic-link email + HMAC token。
+- **SES 換成 SNS** —  voclabs 完全擋 SES；demo 用 single shared SNS topic 帶 email subscribers。
+- **AWS IoT Rule → Lambda → backend HTTP** —  Lambda 同步 invoke，retry 內建在 handler；errorAction → SQS DLQ。
 
-## MVP 限制
+## MVP 限制（已知 + 故意）
 
-- 沒有真實 umbrella detector。
-- 沒有 authentication。
-- 沒有真正 push notification。
-- 沒有正式 migration。
-- 沒有 production-grade image storage。
+- 沒有 fine-tuned ReID（pretrained CLIP zero-shot 區分 fungible items 弱）
+- 沒有 magic-link recovery（清 localStorage / 換裝置 = 失去 owner 身份）
+- 沒有 HTTPS（HTTP-only，session_id 在 LAN 可被嗅探）
+- 沒有 rate limit / abuse prevention
+- 沒有 Alembic migration（用 `scripts/reset_db.py` 一鍵重建）
+- backend / vision / frontend 還沒上 AWS（video demo 不需要）
+
+詳細的 ML domain gap、Pi inference benchmarks、Sharing E Umbrella 教訓，見 `~/.claude/projects/d--Coding-Guardian-Rack/memory/` 各份 reference 檔。

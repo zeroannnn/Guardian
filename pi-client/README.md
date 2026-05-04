@@ -19,7 +19,7 @@ MQTT 是一種輕量級的訊息傳遞協定，適合裝置端、感測器、edg
 
 ### 這個版本的限制
 
-- 預設 `image_mode=auto`：小圖片會 inline 成 base64，大圖片會自動降成 metadata-only，避免 MQTT payload 直接失敗
+- 預設 `image_mode=auto`：小圖片會 inline 成 base64，大圖片會自動降成 metadata-only，避免 MQTT payload 直接失敗。production 應用 `image_mode=s3_presigned`，所有大小都走 S3 presigned PUT。
 - 目前還沒有完整的本地 offline queue，主要依賴 MQTT QoS 與 broker reconnect
 
 ## 這份程式在做什麼
@@ -152,7 +152,7 @@ python simulate_event.py \
 - `--qos`：建議事件用 `1`
 - `--metadata`：JSON object 字串，例如 `'{"confidence": 0.91}'`
 - `--config`：本地 Pi 設定檔路徑，JSON 格式
-- `--image-mode`：`auto`、`base64`、`metadata-only`；預設 `auto`
+- `--image-mode`：`auto`、`base64`、`metadata-only`、`s3_presigned`；預設 `auto`。`s3_presigned` 走完整的 S3 presigned PUT URL flow，正式 production 推薦（見下方 "S3 presigned image upload"）。
 - `--heartbeat-interval`：裝置設定中的 heartbeat interval 秒數
 - `--stay-connected`：publish 完仍保持 MQTT 連線，直到你按 `Ctrl+C`
 
@@ -162,6 +162,48 @@ python simulate_event.py \
 - `guardianrack/control/{node_id}/config`
 - `guardianrack/control/{node_id}/capture`
 - `guardianrack/control/{node_id}/restart`
+- `guardianrack/control/{node_id}/upload-url`（接 Lambda 回傳的 presigned PUT URL）
+
+## S3 presigned image upload (`--image-mode s3_presigned`)
+
+正式 demo / production 用。MQTT 訊息上限 128 KB，所以 inline base64 只適合 < 64 KB 縮圖；真 Pi camera JPG 動輒 200KB+，要走 S3。
+
+Flow（與 `infra/lambda/handler.py` 對接）：
+
+```
+Pi  -- MQTT publish upload-request ------>  AWS IoT Core
+                                                    │ IoT Rule
+                                                    ↓
+                                          Lambda guardianrack-event-forwarder
+                                          mints presigned PUT (5 min)
+                                                    │
+Pi  <-- MQTT receive on upload-url --------- IoT Core
+                                                    
+Pi  -- HTTPS PUT raw bytes ------------>  S3 bucket guardianrack-event-images-...
+
+Pi  -- MQTT publish object_added event ------>  IoT Core (event 帶 image.s3_key, transfer_mode=s3_reference)
+                                                    │ IoT Rule
+                                                    ↓
+                                          Lambda forwards multipart to backend
+                                          (downloads bytes from S3 first)
+```
+
+範例 publish：
+
+```bash
+python simulate_event.py \
+  --config pi-client/config.aws.json \
+  --event object_added \
+  --umbrella-id <umbrella_id> \
+  --image sample_images/capture_xxx.jpg \
+  --image-mode s3_presigned
+```
+
+實作細節：
+
+- 用 `threading.Event` keyed on `request_id` 等 upload-url 回來，timeout 10 秒
+- HTTPS PUT 用 stdlib `urllib.request`（無第三方 dep），timeout 30 秒
+- `--image-mode auto` / `base64` / `metadata-only` 路徑**完全不變**，這是 additive 功能
 
 ## 本地設定檔
 
