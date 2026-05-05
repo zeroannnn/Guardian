@@ -12,6 +12,13 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_optional_float(name: str) -> float | None:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return None
+    return float(value)
+
+
 class Settings:
     app_name: str = "GuardianRack"
     database_url: str
@@ -20,7 +27,7 @@ class Settings:
 
     # Vision
     vision_service_url: str
-    vision_match_threshold: float
+    vision_match_threshold: float | None
 
     # AWS
     use_aws: bool
@@ -42,13 +49,7 @@ class Settings:
         self.cors_origins = [origin.strip() for origin in origins.split(",") if origin.strip()]
 
         self.vision_service_url = os.getenv("VISION_SERVICE_URL", "http://localhost:8001").rstrip("/")
-        # Plan A: 0.55 default reflects the operator-reported "same instance,
-        # different crop/lighting" floor for CLIP ViT-B/32. The HSV histogram
-        # secondary cue resolves false positives in the [0.45, 0.70] band, so
-        # a lower base threshold trades raw FAR for higher recall on real
-        # phone-vs-rack pairs. Tune via env once per-deployment data exists —
-        # see vision/scripts/clip/calibrate_threshold.py.
-        self.vision_match_threshold = float(os.getenv("VISION_MATCH_THRESHOLD", "0.55"))
+        self.vision_match_threshold = _env_optional_float("VISION_MATCH_THRESHOLD")
 
         self.use_aws = _env_bool("USE_AWS", False)
         self.aws_region = os.getenv("AWS_REGION", "us-east-1")

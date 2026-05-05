@@ -5,10 +5,8 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageChops
-import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-CONFIG = ROOT / "vision/configs.yaml"
+from vision.config import get_config, resolve_path
 
 _clip_encoder: Any | None = None
 
@@ -62,14 +60,12 @@ def _get_clip_encoder():
     if _clip_encoder is None:
         from vision.clip.encoder import ClipEncoder
 
-        config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["clip"]["inference"]
-        weights = config.get("weights")
-        weights_path = str(ROOT / weights) if weights else None
+        weights_path = resolve_path(get_config("clip", "inference", "weights"))
         _clip_encoder = ClipEncoder(
-            model_name=config["model"],
-            pretrained=config.get("pretrained", "openai"),
-            weights_path=weights_path,
-            device=config.get("device", "cpu"),
+            model_name=get_config("clip", "inference", "model", default="ViT-B-32"),
+            pretrained=get_config("clip", "inference", "pretrained", default="openai"),
+            weights_path=str(weights_path) if weights_path else None,
+            device=get_config("clip", "inference", "device", default="cpu"),
         )
     return _clip_encoder
 

@@ -1,16 +1,15 @@
 import sys
 from itertools import combinations
-from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
+from vision.config import get_config, require_path
 from vision.vision import clip_encode
 
 
-IMAGE_DIR = ROOT / "vision" / "img_converted"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
@@ -21,17 +20,18 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 
 
 def main() -> int:
-    if not IMAGE_DIR.exists():
-        print(f"Image directory not found: {IMAGE_DIR}")
+    image_dir = require_path(get_config("clip_debug", "image_dir", default="vision/img_converted"))
+    if not image_dir.exists():
+        print(f"Image directory not found: {image_dir}")
         return 1
 
     image_paths = sorted(
-        path for path in IMAGE_DIR.iterdir()
+        path for path in image_dir.iterdir()
         if path.is_file() and path.suffix.lower() in IMAGE_EXTS
     )
 
     if len(image_paths) < 2:
-        print(f"Need at least 2 images in {IMAGE_DIR}")
+        print(f"Need at least 2 images in {image_dir}")
         return 1
 
     print(f"Found {len(image_paths)} images")
