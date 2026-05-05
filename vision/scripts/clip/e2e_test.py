@@ -9,11 +9,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
+from vision.config import get_config
 from vision.adapter import identify_image, register_image
 
 
 def main() -> int:
     img_dir = ROOT / "vision" / "img_converted"
+    threshold = get_config("matching", get_config("embedding", "backend", default="clip"), "threshold", default=0.55)
 
     # Local fixture mapping. These files are not special to the pipeline;
     # they are just convenient examples for a registration + scan demo.
@@ -67,7 +69,7 @@ def main() -> int:
         ("Pi Scene 2 (different scene)",             pi_scene_2),
     ]:
         print(f"\n  📷 {scene_name}")
-        result = identify_image(scene_path, gallery, threshold=0.70)
+        result = identify_image(scene_path, gallery, threshold=threshold)
         print(f"    Detected: {result.num_detected} umbrella(s)")
         print(f"    Latency:  {result.latency_ms:.0f}ms")
 
@@ -90,17 +92,17 @@ def main() -> int:
     print("LATENCY SUMMARY")
     print("-" * 70)
     print(f"  Pipeline load (one-time):   {load_time*1000:>8.0f}ms")
-    print(f"  Register (phone photo):     {reg_a.latency_ms:>8.0f}ms  (YOLO + CLIP per image)")
+    print(f"  Register (phone photo):     {reg_a.latency_ms:>8.0f}ms  (YOLO + embedding per image)")
 
     # Re-run scan for clean latency measurement
     t0 = time.time()
     _ = identify_image(pi_scene_1, gallery)
     scan_time = (time.time() - t0) * 1000
-    print(f"  Scan+Identify (1 scene):    {scan_time:>8.0f}ms  (YOLO + N×CLIP + gallery match)")
+    print(f"  Scan+Identify (1 scene):    {scan_time:>8.0f}ms  (YOLO + N×embedding + gallery match)")
     print()
     print("  Breakdown estimate:")
     print(f"    YOLO inference:           ~{75:>5}ms")
-    print(f"    CLIP encode (per crop):   ~{127:>5}ms")
+    print(f"    Embedding encode/crop:    ~{127:>5}ms")
     print(f"    Gallery match (N users):  ~{1:>5}ms  (just cosine sim, negligible)")
     print(f"    Total for 5 umbrellas:    ~{75 + 127*5:>5}ms")
 

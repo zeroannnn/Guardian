@@ -63,15 +63,14 @@ yolo:
     conf: 0.20
 
 benchmark:
-  phone: vision/img_converted/IMG_7590.jpg
-  scene: vision/img_converted/IMG_7591.jpg
+  register_image: vision/img_converted/IMG_7590.jpg
+  scene_image: vision/img_converted/IMG_7591.jpg
   same_pair: [vision/img_converted/IMG_7590.jpg, vision/img_converted/IMG_7591.jpg]
   diff_pair: [vision/img_converted/IMG_7587.jpg, vision/img_converted/IMG_7590.jpg]
   debug_dir: vision/runs/benchmark_debug
-  backends: [clip, dino]
-  masks: [none, sam, grabcut]
+  backends: [dino]
+  masks: [none]
   repeat: 1
-  threshold: 0.55
   device: cpu
   warmup: true
   yolo:
@@ -80,7 +79,21 @@ benchmark:
     weights:
 
 embedding:
-  backend: clip
+  backend: dino # clip | dino
+
+matching:
+  clip:
+    threshold: 0.55
+    ambiguity_lo: 0.45
+    ambiguity_hi: 0.70
+    fuse_weight_embedding: 0.7
+    fuse_weight_hist: 0.3
+  dino:
+    threshold: 0.60
+    ambiguity_lo: 0.45
+    ambiguity_hi: 0.70
+    fuse_weight_embedding: 0.7
+    fuse_weight_hist: 0.3
 
 dino:
   inference:
@@ -89,11 +102,21 @@ dino:
     local_files_only: true
 
 masking:
-  backend: none
+  backend: none # none | sam | grabcut
   sam_checkpoint: vision/artifacts/sam/sam_vit_b_01ec64.pth
   sam_model_type: vit_b
   sam_device: cpu
   background: white
+
+masking_debug:
+  image: vision/img_converted/IMG_7590.jpg
+  backend: sam
+  output_dir: vision/runs/masking_debug
+  max_detections: 5
+  bbox:
+  yolo_conf:
+  yolo_imgsz:
+  device: cpu
 
 clip:
   inference:
@@ -102,3 +125,9 @@ clip:
     imgsz: 224
     device: cpu
     weights:
+
+clip_debug:
+  image_dir: vision/img_converted
+  images:
+    - vision/img_converted/IMG_7590.jpg
+    - vision/img_converted/IMG_7591.jpg

@@ -36,13 +36,8 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from vision.pipeline import (  # noqa: E402  (path-fixup must come first)
-    AMBIGUITY_HI,
-    AMBIGUITY_LO,
-    FUSE_WEIGHT_CLIP,
-    FUSE_WEIGHT_HIST,
-    UmbrellaPipeline,
-)
+from vision.matching import AMBIGUITY_HI, AMBIGUITY_LO, FUSE_WEIGHT_CLIP, FUSE_WEIGHT_HIST, cosine_sim, hist_cosine  # noqa: E402
+from vision.pipeline import UmbrellaPipeline  # noqa: E402
 
 
 def _resolve(path_str: str) -> Path:
@@ -124,8 +119,8 @@ def calibrate(csv_path: Path, recall_floor: float, weights: str | None) -> None:
             except FileNotFoundError as exc:
                 print(f"[skip] {exc}", file=sys.stderr)
                 continue
-            clip_cos = pipe._cosine_sim(reg_a.embedding, reg_b.embedding)
-            hist_cos = pipe._hist_cosine(reg_a.hsv_histogram, reg_b.hsv_histogram)
+            clip_cos = cosine_sim(reg_a.embedding, reg_b.embedding)
+            hist_cos = hist_cosine(reg_a.hsv_histogram, reg_b.hsv_histogram)
             fused = _fused(clip_cos, hist_cos)
             rows.append((label, path_a, path_b, clip_cos, hist_cos, fused))
             (same_clip if label == "same" else diff_clip).append(clip_cos)

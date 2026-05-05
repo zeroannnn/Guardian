@@ -18,8 +18,6 @@ from vision.api_models import (
 from vision.pipeline import Detection, RegisterResult, ScanResult, UmbrellaPipeline
 
 
-
-
 def _validate_image_path(image_path: str) -> str:
     path = Path(image_path)
     if not path.exists():
@@ -148,17 +146,18 @@ def scan_image(image_path: str) -> ScanResponse:
 def identify_image(
     image_path: str,
     gallery: dict[str, list[float]],
-    threshold: float = 0.55,
+    threshold: float | None = None,
     gallery_features: dict[str, dict[str, list[float]]] | None = None,
 ) -> IdentifyResponse:
     pipe = get_pipeline()
+    actual_threshold = pipe.match_threshold(threshold)
     result = pipe.scan_and_identify(
         _validate_image_path(image_path),
         gallery,
-        threshold=threshold,
+        threshold=actual_threshold,
         gallery_features=gallery_features,
     )
-    return _identify_to_response(result, threshold)
+    return _identify_to_response(result, actual_threshold)
 
 
 def compare_images(image_path_a: str, image_path_b: str) -> CompareResponse:
@@ -185,7 +184,7 @@ def scan_image_dict(image_path: str) -> dict[str, Any]:
 def identify_image_dict(
     image_path: str,
     gallery: dict[str, list[float]],
-    threshold: float = 0.55,
+    threshold: float | None = None,
     gallery_features: dict[str, dict[str, list[float]]] | None = None,
 ) -> dict[str, Any]:
     return identify_image(image_path, gallery, threshold, gallery_features).model_dump()

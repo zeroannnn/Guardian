@@ -3,12 +3,12 @@ import time
 from pathlib import Path
 
 import numpy as np
-import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from vision.clip.encoder import ClipEncoder
+from vision.config import get_config, resolve_path
 
 
 def ms(seconds: float) -> float:
@@ -16,26 +16,25 @@ def ms(seconds: float) -> float:
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print("Usage: python vision/scripts/clip/benchmark.py <image1> [image2 ...]")
+    images = [resolve_path(path) for path in (get_config("clip_debug", "images", default=[]) or [])]
+    images = [path for path in images if path is not None]
+    if not images:
+        print("clip_debug.images is empty")
         return 1
-
-    images = [Path(path) for path in sys.argv[1:]]
     missing = [path for path in images if not path.exists()]
     if missing:
         print(f"Image not found: {missing[0]}")
         return 1
 
-    config = yaml.safe_load((ROOT / "vision/configs.yaml").read_text(encoding="utf-8"))["clip"]["inference"]
-    weights = config.get("weights")
-    weights_path = str(ROOT / weights) if weights else None
+    model_config = get_config("clip", "inference", default={}) or {}
+    weights_path = resolve_path(model_config.get("weights"))
 
     start = time.perf_counter()
     encoder = ClipEncoder(
-        model_name=config["model"],
-        pretrained=config.get("pretrained", "openai"),
-        weights_path=weights_path,
-        device=config.get("device", "cpu"),
+        model_name=model_config["model"],
+        pretrained=model_config.get("pretrained", "openai"),
+        weights_path=str(weights_path) if weights_path else None,
+        device=model_config.get("device", "cpu"),
     )
     print(f"model_load_ms={ms(time.perf_counter() - start)}")
 

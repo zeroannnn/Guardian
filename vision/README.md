@@ -6,26 +6,34 @@
 
 ```text
 vision/
-  pipeline.py                # 核心 ML：register 用 YOLO escalation；scan 與 inference.py 對齊單次 YOLO pass → crop → CLIP/DINO + HSV match
+  pipeline.py                # 核心 orchestration：detect -> crop/mask -> embed -> match
   adapter.py                 # 穩定 Python API：把 pipeline dataclass 轉成 JSON-safe schema
   api_models.py              # Pydantic request/response schema，backend contract 寫在這裡
   service.py                 # FastAPI vision service，讓 backend 用 HTTP 呼叫 heavy ML
   vision.py                  # legacy 輕量 API：histogram、frame diff、CLIP helper
   configs.yaml               # 本機訓練與 inference 設定
+  config.py                  # 集中讀取 configs.yaml
+  detector.py                # YOLO detection / retry / crop
+  matching.py                # TTA / histogram / similarity / fusion
+  pipeline_models.py         # pipeline dataclass
+  tracking.py                # SceneTracker
   requirements.txt           # vision + YOLO training dependencies
   clip/
     encoder.py               # CLIP image encoder，用於 Enhanced Mode matching
   dino/
     encoder.py               # DINOv2 image encoder，可作為 CLIP 的 image-to-image 替代 backend
-  sam/
+  masking/
     masker.py                # optional foreground masking：none / grabcut / sam
   scripts/
+    benchmark.py             # config-driven benchmark
     clip/
       inference.py           # CLIP embedding / similarity 測試
       benchmark.py           # CLIP latency benchmark
       pairwise.py            # img_converted 全部兩兩比較
       compare_crop_clip.py   # 比較 full-image CLIP vs YOLO-crop + CLIP
       e2e_test.py            # 走 adapter 的本機端到端 smoke test
+    masking/
+      inference.py           # 儲存 raw crop / masked crop debug 圖
     yolo/
       train.py               # 本機 YOLO training
       inference.py           # 本機 YOLO inference
@@ -468,7 +476,7 @@ YOLO detect
 設計原則：
 
 - `vision/dino/encoder.py` 的 public interface 對齊 `ClipEncoder`：`encode(...)`、`encode_batch(...)`、`similarity(...)`。
-- `vision/sam/masker.py` 提供 `ForegroundMasker`，目前支援 `none`、`grabcut`、`sam` 三種 backend。
+- `vision/masking/masker.py` 提供 `ForegroundMasker`，目前支援 `none`、`grabcut`、`sam` 三種 backend。
 - Backend 仍只看 `embedding`、`hsv_histogram`、`model_version`，不需要知道內部是 CLIP 還是 DINO。
 - CLIP embedding 和 DINO embedding 不能混在同一個 gallery 裡。切換到 DINO 後，舊 registration embedding 要重新產生，或 backend 必須用 `model_version` 過濾 gallery。
 
@@ -512,59 +520,27 @@ masking:
 
 ### Benchmark
 
-`vision/benchmark.py` 可以比較 CLIP / DINO、none / grabcut / sam masking，以及 register / scan / identify runtime。
+`vision/scripts/benchmark.py` 可以比較 CLIP / DINO、none / grabcut / sam masking，以及 register / scan / identify runtime。
 
-預設值集中在 `vision/configs.yaml` 的 `benchmark` 區塊。預設只跑 `clip + none`，避免 DINO/SAM 在沒有 cache/checkpoint 或 CPU 太慢時讓基本 benchmark 失敗。預設使用 `vision/img_converted/*.jpg` 前兩張圖，並讀取同一份 YOLO `conf/imgsz/weights` 設定，避免 benchmark 和 YOLO inference script 條件不一致：
-
-```bash
-python vision/benchmark.py
-```
-
-覆寫 YOLO inference 條件：
+預設值集中在 `vision/configs.yaml` 的 `benchmark` 區塊。benchmark 現在是純 config-driven，不再靠 CLI flags 覆寫。
 
 ```bash
-python vision/benchmark.py --yolo-conf 0.20 --yolo-imgsz 640
+python vision/scripts/benchmark.py
 ```
 
-指定 phone registration image 和 Pi scene image：
+常用設定：
 
-```bash
-python vision/benchmark.py \
-  --phone vision/img_converted/phone.jpg \
-  --scene vision/img_converted/scene.jpg
+```yaml
+benchmark:
+  register_image: vision/img_converted/IMG_7590.jpg
+  scene_image: vision/img_converted/IMG_7591.jpg
+  same_pair: [vision/img_converted/IMG_7590.jpg, vision/img_converted/IMG_7591.jpg]
+  diff_pair: [vision/img_converted/IMG_7587.jpg, vision/img_converted/IMG_7590.jpg]
+  backends: [clip, dino]
+  masks: [none, sam, grabcut]
 ```
 
-明確比較 CLIP vs DINO、crop -> embedding vs crop -> grabcut -> embedding：
-
-```bash
-python vision/benchmark.py \
-  --phone vision/img_converted/phone.jpg \
-  --scene vision/img_converted/scene.jpg \
-  --backends clip dino \
-  --masks none grabcut \
-  --repeat 3
-```
-
-測已知同傘 / 不同傘 pair：
-
-```bash
-python vision/benchmark.py \
-  --same-pair vision/img_converted/phone.jpg vision/img_converted/same_scene.jpg \
-  --diff-pair vision/img_converted/phone.jpg vision/img_converted/different_scene.jpg \
-  --backends clip dino \
-  --masks none grabcut
-```
-
-如果要測 SAM：
-
-```bash
-python vision/benchmark.py \
-  --phone vision/img_converted/phone.jpg \
-  --scene vision/img_converted/scene.jpg \
-  --masks sam
-```
-
-但你必須先在 `configs.yaml` 設定：
+如果要測 SAM，除了在 `benchmark.masks` 加上 `sam` 以外，也要在 `configs.yaml` 設定：
 
 ```yaml
 masking:

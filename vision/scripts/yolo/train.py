@@ -4,12 +4,13 @@
 import os
 import sys
 from pathlib import Path
-from ultralytics import YOLO
-import yaml
-
 
 ROOT = Path(__file__).resolve().parents[3]
-CONFIG = ROOT / "vision/configs.yaml"
+sys.path.insert(0, str(ROOT))
+
+from ultralytics import YOLO
+
+from vision.config import get_config
 
 
 def abs_path(value: str) -> Path:
@@ -23,7 +24,7 @@ def model_path(value: str) -> str:
 
 
 def load_profile(name: str) -> dict:
-    yolo = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["yolo"]
+    yolo = get_config("yolo", default={}) or {}
     profile = yolo.get(name)
     if profile is None:
         choices = ", ".join(k for k in yolo if k != "default")
@@ -58,8 +59,8 @@ def prepare_dataset(config: dict) -> None:
 
 
 def main() -> int:
-    yolo = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["yolo"]
-    profile_name = sys.argv[1] if len(sys.argv) > 1 else yolo["default"]
+    yolo = get_config("yolo", default={}) or {}
+    profile_name = yolo.get("default", "local")
     config = load_profile(profile_name)
     print(f"Using YOLO profile: {profile_name}")
 

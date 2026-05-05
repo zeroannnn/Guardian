@@ -462,6 +462,7 @@ async def post_pi_event(
                     md["is_match"] = ident["is_match"]
                     md["secondary_score"] = ident.get("secondary_score", 0.0)
                     md["vision_num_detected"] = ident["num_detected"]
+                    md["vision_threshold"] = ident.get("threshold")
                     umbrella.metadata_json = md
                     if ident["is_match"]:
                         umbrella.status = "protected"
@@ -469,10 +470,12 @@ async def post_pi_event(
                             f"Umbrella verified (similarity {ident['best_match_score']:.2f})."
                         )
                     else:
+                        threshold_used = ident.get("threshold")
+                        threshold_display = float(threshold_used) if threshold_used is not None else 0.0
                         umbrella.status = "unverified"
                         message = (
                             f"Pi saw an umbrella but similarity {ident['best_match_score']:.2f} "
-                            f"is below threshold {settings.vision_match_threshold:.2f}. "
+                            f"is below threshold {threshold_display:.2f}. "
                             "Re-position and try again."
                         )
                 except VisionServiceError as exc:
