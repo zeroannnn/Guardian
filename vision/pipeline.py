@@ -25,6 +25,8 @@ from PIL import Image
 from ultralytics import YOLO
 
 from vision.clip.encoder import ClipEncoder
+from vision.dino.encoder import DinoEncoder
+from vision.sam.masker import ForegroundMasker
 
 # Plan A constants — see docs/research-umbrella-cv-best-practices.md §5.
 # Ambiguity band of CLIP cosine where the HSV histogram secondary cue acts as
@@ -111,7 +113,7 @@ class FrameDiff:
 # Pipeline
 
 class UmbrellaPipeline:
-    """Run YOLO detection, crop umbrellas, and encode crops with CLIP."""
+    """Run YOLO detection, optional masking, and image embedding."""
 
     def __init__(
         self,
@@ -119,14 +121,17 @@ class UmbrellaPipeline:
         clip_model: str | None = None,
         clip_pretrained: str | None = None,
         device: str = "cpu",
-        yolo_conf: float = 0.20,
+        yolo_conf: float | None = None,
+        yolo_imgsz: int | None = None,
         crop_padding: float = 0.10,
+        embedding_backend: str | None = None,
+        mask_backend: str | None = None,
     ) -> None:
         config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
 
         # --- YOLO ---
+        yolo_cfg = config["yolo"]["inference"]
         if yolo_weights is None:
-            yolo_cfg = config["yolo"]["inference"]
             weights_path = Path(yolo_cfg["model"])
             if not weights_path.is_absolute():
                 weights_path = ROOT / weights_path
@@ -135,18 +140,63 @@ class UmbrellaPipeline:
         if not weights_path.exists():
             raise FileNotFoundError(f"YOLO weights not found: {weights_path}")
         self.yolo = YOLO(str(weights_path))
-        self.yolo_conf = yolo_conf
+        self.yolo_weights_path = str(weights_path)
+        self.yolo_conf = float(yolo_conf if yolo_conf is not None else yolo_cfg.get("conf", 0.20))
+        self.yolo_imgsz = int(yolo_imgsz if yolo_imgsz is not None else yolo_cfg.get("imgsz", 640))
 
-        # --- CLIP ---
-        clip_cfg = config.get("clip", {}).get("inference", {})
-        clip_weights = clip_cfg.get("weights")
-        clip_weights_path = str(ROOT / clip_weights) if clip_weights else None
-        self.clip = ClipEncoder(
-            model_name=clip_model or clip_cfg.get("model", "ViT-B-32"),
-            pretrained=clip_pretrained or clip_cfg.get("pretrained", "openai"),
-            weights_path=clip_weights_path,
-            device=device,
+        # --- Embedding backend ---
+        embedding_cfg = config.get("embedding", {})
+        self.embedding_backend = (embedding_backend or embedding_cfg.get("backend", "clip")).lower()
+
+        if self.embedding_backend == "clip":
+            clip_cfg = config.get("clip", {}).get("inference", {})
+            clip_weights = clip_cfg.get("weights")
+            clip_weights_path = str(ROOT / clip_weights) if clip_weights else None
+            self.embedder = ClipEncoder(
+                model_name=clip_model or clip_cfg.get("model", "ViT-B-32"),
+                pretrained=clip_pretrained or clip_cfg.get("pretrained", "openai"),
+                weights_path=clip_weights_path,
+                device=device,
+            )
+            self.embedding_dim = 512
+            embedder_version = f"clip-{clip_cfg.get('model', 'ViT-B-32').lower()}"
+        elif self.embedding_backend == "dino":
+            dino_cfg = config.get("dino", {}).get("inference", {})
+            dino_weights = dino_cfg.get("weights")
+            dino_weights_path = str(ROOT / dino_weights) if dino_weights else None
+            dino_model = dino_cfg.get("model", "facebook/dinov2-base")
+            self.embedder = DinoEncoder(
+                model_name=dino_model,
+                weights_path=dino_weights_path,
+                device=device,
+                local_files_only=bool(dino_cfg.get("local_files_only", False)),
+            )
+            self.embedding_dim = 768
+            embedder_version = dino_model.replace("facebook/", "").replace("/", "-")
+        else:
+            raise ValueError(f"Unsupported embedding backend: {self.embedding_backend}")
+
+        # Backward-compatible alias for older scripts that directly accessed pipe.clip.
+        self.clip = self.embedder if self.embedding_backend == "clip" else None
+
+        # --- Optional foreground masking ---
+        masking_cfg = config.get("masking", {})
+        self.mask_backend = (mask_backend or masking_cfg.get("backend", "none")).lower()
+        sam_checkpoint = masking_cfg.get("sam_checkpoint")
+        if sam_checkpoint and not Path(sam_checkpoint).is_absolute():
+            sam_checkpoint = str(ROOT / sam_checkpoint)
+        self.masker = ForegroundMasker(
+            backend=self.mask_backend,
+            sam_checkpoint=sam_checkpoint,
+            sam_model_type=masking_cfg.get("sam_model_type", "vit_b"),
+            sam_device=masking_cfg.get("sam_device", device),
+            background=masking_cfg.get("background", "white"),
         )
+
+        self.model_version = f"yolo11s+{embedder_version}"
+        if self.mask_backend != "none":
+            self.model_version += f"+{self.mask_backend}-mask"
+
         self.device = device
         self.crop_padding = crop_padding
 
@@ -177,6 +227,18 @@ class UmbrellaPipeline:
         )
         return image.crop(crop_box)
 
+    def _prepare_crop(
+        self,
+        image: Image.Image,
+        bbox: tuple[float, float, float, float],
+    ) -> Image.Image:
+        """Crop with padding, then optionally apply foreground masking."""
+        if self.mask_backend == "none":
+            return self._crop_with_padding(image, bbox)
+
+        # SAM/GrabCut need original-image coordinates.
+        return self.masker.mask_crop(image, bbox, padding=self.crop_padding)
+
     def _detect_all(
         self,
         image: Image.Image,
@@ -188,10 +250,9 @@ class UmbrellaPipeline:
         kwargs: dict[str, Any] = {
             "source": image,
             "conf": conf if conf is not None else self.yolo_conf,
+            "imgsz": imgsz if imgsz is not None else self.yolo_imgsz,
             "verbose": False,
         }
-        if imgsz is not None:
-            kwargs["imgsz"] = imgsz
         if augment:
             kwargs["augment"] = True
         results = self.yolo.predict(**kwargs)
@@ -210,7 +271,7 @@ class UmbrellaPipeline:
         return detections
 
     def _detect_with_retry(self, image: Image.Image) -> list[Detection]:
-        """Detect at default size; on miss, escalate to high-res + TTA augment.
+        """Detect for registration photos; on miss, escalate to high-res + TTA augment.
 
         Order of attempts:
           1. default conf + default imgsz=640 (fast path, hits ~95% of well-
@@ -223,9 +284,8 @@ class UmbrellaPipeline:
           3. half conf + HIRES_IMGSZ + augment=True (last-resort low-contrast
              salvage before strict mode raises)
 
-        The escalation only fires when the cheap path returns 0 detections,
-        so happy-path latency is unchanged. See docs/research-umbrella-cv-
-        best-practices.md §1 + manual probe 2026-05-04 (IMG_2808 / IMG_2809).
+        This helper is only for register(), not scan(). It helps close-up phone
+        photos but is too aggressive for cluttered Pi scene images.
         """
         detections = self._detect_all(image)
         if detections:
@@ -254,7 +314,7 @@ class UmbrellaPipeline:
             crop.crop((int(w * 0.05), int(h * 0.05), int(w * 0.95), int(h * 0.95))),
             crop.crop((int(w * 0.10), int(h * 0.10), int(w * 0.90), int(h * 0.90))),
         ]
-        embeddings = self.clip.encode_batch(variants)
+        embeddings = self.embedder.encode_batch(variants)
         avg = np.asarray(embeddings, dtype=np.float32).mean(axis=0)
         norm = float(np.linalg.norm(avg))
         if norm > 0:
@@ -334,7 +394,7 @@ class UmbrellaPipeline:
 
         if detections:
             best = detections[0]
-            crop = self._crop_with_padding(pil, best.bbox)
+            crop = self._prepare_crop(pil, best.bbox)
             embedding = self._encode_with_tta(crop)
             hsv = self._hsv_histogram(crop)
             result = RegisterResult(
@@ -361,11 +421,12 @@ class UmbrellaPipeline:
         """Detect and embed all umbrellas in a Pi scene image."""
         t0 = time.time()
         pil = self._load_image(image)
-        detections = self._detect_with_retry(pil)
+        # Keep scan() aligned with the single-pass YOLO inference script.
+        detections = self._detect_all(pil)
 
         umbrellas: list[ScannedUmbrella] = []
         for det in detections:
-            crop = self._crop_with_padding(pil, det.bbox)
+            crop = self._prepare_crop(pil, det.bbox)
             embedding = self._encode_with_tta(crop)
             hsv = self._hsv_histogram(crop)
             umbrellas.append(ScannedUmbrella(
@@ -426,7 +487,7 @@ class UmbrellaPipeline:
         image_a: str | Image.Image,
         image_b: str | Image.Image,
     ) -> float:
-        """Compare two single-umbrella images after YOLO-crop + CLIP encode.
+        """Compare two single-umbrella images after YOLO-crop + embedding.
 
         Uses ``strict=False`` so callers that pass arbitrary images (test
         scripts, demos) still get a similarity score even when YOLO misses.
