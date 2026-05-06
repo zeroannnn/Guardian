@@ -128,7 +128,8 @@ export default function CheckInPage() {
 
       // 3) register with vision service (restore full backend check)
       const reg = await api.registerUmbrella(session.id);
-      setUmbrellaId(reg.umbrella_id ?? reg.id ?? null);
+      // reg has umbrella_id (no `id` property), so prefer umbrella_id directly
+      setUmbrellaId(reg.umbrella_id ?? null);
       setStep('done');
       setMessage(reg.message ?? 'Registered successfully.');
       try {
@@ -193,6 +194,39 @@ export default function CheckInPage() {
     }
   }
 
+  async function viewUmbrellasByEmail(): Promise<void> {
+    const email = lookupEmail.trim();
+    setLookupError('');
+    setLookupResults([]);
+    if (!email) {
+      setLookupError('Please enter an email address to search.');
+      return;
+    }
+    setLookupBusy(true);
+    try {
+      // Prefer an api helper if present; otherwise fall back to a simple fetch.
+      let results: any[] = [];
+      if (typeof (api as any).lookupUmbrellasByEmail === 'function') {
+        results = await (api as any).lookupUmbrellasByEmail(email);
+      } else {
+        const res = await fetch(`/api/umbrellas?email=${encodeURIComponent(email)}`);
+        if (!res.ok) {
+          const body = await res.json().catch(() => null);
+          throw new Error(body?.message ?? `Lookup failed (${res.status})`);
+        }
+        results = await res.json();
+      }
+
+      if (!Array.isArray(results)) results = results ? [results] : [];
+      setLookupResults(results);
+      if (!results.length) setLookupError('No umbrellas found for that email.');
+    } catch (err) {
+      const apiErr = err instanceof ApiError ? err : null;
+      setLookupError(apiErr?.message ?? (err instanceof Error ? err.message : 'Lookup failed'));
+    } finally {
+      setLookupBusy(false);
+    }
+  }
   return (
     <main className="hero-grid">
       <style>{`
@@ -302,8 +336,11 @@ export default function CheckInPage() {
 
         {step === 'done' ? (
           <>
-            <div style={{marginTop:8}}>
+            <div style={{marginTop:8, display: 'flex', gap: 8, alignItems: 'center'}}>
               <button className="secondary-button" type="button" onClick={protectAnother}>Protect another</button>
+              {umbrellaId ? (
+                <Link className="primary-link" to={`/umbrella/${umbrellaId}`}>View umbrella</Link>
+              ) : null}
             </div>
           </>
         ) : null}
