@@ -63,14 +63,14 @@ yolo:
     conf: 0.20
 
 benchmark:
-  register_image: vision/img_converted/IMG_7590.jpg
-  scene_image: vision/img_converted/IMG_7591.jpg
-  same_pair: [vision/img_converted/IMG_7590.jpg, vision/img_converted/IMG_7591.jpg]
-  diff_pair: [vision/img_converted/IMG_7587.jpg, vision/img_converted/IMG_7590.jpg]
+  register_image: vision/img_converted/openimages_22009267df1eef43.jpg
+  scene_image: vision/img_converted/openimages_c1e3d0a2886a93c7.jpg
+  same_pair: [vision/img_converted/IMG_2808.jpg, vision/img_converted/IMG_2809.jpg]
+  diff_pair: [vision/img_converted/IMG_2808.jpg, vision/img_converted/openimages_22009267df1eef43.jpg]
   debug_dir: vision/runs/benchmark_debug
-  backends: [dino]
-  masks: [none]
-  repeat: 1
+  backends: [clip, dino]
+  masks: [none, grabcut]
+  repeat: 3
   device: cpu
   warmup: true
   yolo:
