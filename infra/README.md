@@ -1,10 +1,17 @@
 # GuardianRack AWS Infra
 
-Idempotent deploy/teardown for the AWS layer:
-S3 (event images) + SQS DLQ + Lambda forwarder + 2 IoT Rules + SNS alert topic
-(with email subscriptions). SES verification runs best-effort and is silently
-skipped in voclabs since `ses:*` is fully blocked there — alerts go through
-SNS instead.
+Idempotent deploy/teardown for the full AWS layer:
+
+**Event ingestion (already shipped):**
+S3 (event images) + SQS DLQ + Lambda forwarder + 2 IoT Rules + SNS alert topic.
+
+**Hackathon deployment (added 2026-05-07 per `~/.claude/plans/memory-pi-parallel-spark.md`):**
+RDS Postgres `db.t4g.micro` + ECR + backend FastAPI Lambda (Mangum) + S3 SPA bucket +
+CloudFront + EventBridge prewarm. Vision service stays on the Mac mini at home behind a
+Cloudflare named tunnel — no AWS GPU/CPU bill for inference.
+
+SES verification runs best-effort and is silently skipped in voclabs since `ses:*` is
+fully blocked there — alerts go through SNS instead.
 
 Designed for **AWS Academy Learner Lab (voclabs)**. Re-runnable after every
 fresh lab session.
@@ -81,12 +88,88 @@ hostname, point Lambda at the new one without redeploying:
 
 ## Single-step re-runs
 
+Existing event-ingestion stack:
+
 ```powershell
-.\.venv\Scripts\python.exe infra\deploy.py --step lambda   # rebuild + push lambda code
+.\.venv\Scripts\python.exe infra\deploy.py --step lambda   # rebuild + push Pi-event Lambda code
 .\.venv\Scripts\python.exe infra\deploy.py --step rules    # replace IoT rules
 .\.venv\Scripts\python.exe infra\deploy.py --step sns      # re-create topic + re-subscribe emails
 .\.venv\Scripts\python.exe infra\deploy.py --step ses      # best-effort SES (skipped in voclabs)
 ```
+
+AWS deployment plan steps:
+
+```powershell
+.\.venv\Scripts\python.exe infra\deploy.py --step rds              # provision Postgres db.t4g.micro
+.\.venv\Scripts\python.exe infra\deploy.py --step ecr              # create ECR repo for backend image
+.\.venv\Scripts\python.exe infra\deploy.py --step build-backend    # docker build + push backend Lambda image
+.\.venv\Scripts\python.exe infra\deploy.py --step web-bucket       # SPA bucket (public-read static-site)
+.\.venv\Scripts\python.exe infra\deploy.py --step cloudfront       # CloudFront distribution in front of SPA
+.\.venv\Scripts\python.exe infra\deploy.py --step backend-lambda   # backend Lambda + Function URL (uses CF domain)
+.\.venv\Scripts\python.exe infra\deploy.py --step prewarm          # EventBridge rule rate(4 min) -> /health
+```
+
+Common operations:
+
+```powershell
+.\.venv\Scripts\python.exe infra\deploy.py --rebuild-backend-image  # after backend code change: build + push + lambda-update
+.\.venv\Scripts\python.exe infra\deploy.py --frontend-sync          # after FE change: build + s3 sync + cf invalidate
+.\.venv\Scripts\python.exe infra\deploy.py --stop-rds               # save lab credit between sessions (auto-restart in 7 days)
+```
+
+## First-time AWS deployment (full plan)
+
+Order matters because each step's outputs feed the next.
+
+```powershell
+# 0. pre-flight
+aws sts get-caller-identity                  # confirm voclabs session active
+# generate strong RDS password and put in infra/.env :
+python -c "import secrets,string; print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(32)))"
+
+# 1. existing stack (idempotent, runs first to create event-images bucket etc.)
+.\.venv\Scripts\python.exe infra\deploy.py --step lambda
+.\.venv\Scripts\python.exe infra\deploy.py --step sns
+
+# 2. RDS Postgres (~5-10 min wait on first creation)
+.\.venv\Scripts\python.exe infra\deploy.py --step rds
+
+# 3. one-shot DB schema bootstrap from your laptop
+$env:DATABASE_URL = "postgresql+psycopg://guardianrack:<RDS_MASTER_PASSWORD>@<endpoint>:5432/guardianrack?sslmode=require"
+$env:PYTHONPATH = "backend"
+.\.venv\Scripts\python.exe -m scripts.reset_db
+
+# 4. Cloudflare named tunnel for vision (on the Mac mini, not this machine)
+#    cloudflared tunnel create guardianrack-vision
+#    cloudflared tunnel route dns guardianrack-vision vision.<your-domain>
+#    install LaunchDaemon, point at http://localhost:8001
+
+# 5. SPA bucket + CloudFront (CF takes ~15 min to fully propagate, but the domain is known immediately)
+.\.venv\Scripts\python.exe infra\deploy.py --step web-bucket
+.\.venv\Scripts\python.exe infra\deploy.py --step cloudfront
+
+# 6. backend container image -> ECR -> Lambda + Function URL
+.\.venv\Scripts\python.exe infra\deploy.py --step build-backend
+.\.venv\Scripts\python.exe infra\deploy.py --step backend-lambda
+
+# 7. wire Pi forwarder Lambda at the new backend
+.\.venv\Scripts\python.exe infra\deploy.py --update-backend-url <BACKEND_FUNCTION_URL>
+
+# 8. frontend build + sync to SPA bucket
+.\.venv\Scripts\python.exe infra\deploy.py --frontend-sync
+
+# 9. prewarm rule
+.\.venv\Scripts\python.exe infra\deploy.py --step prewarm
+
+# 10. smoke test
+curl https://<BACKEND_FUNCTION_URL>/health
+curl -I https://<CLOUDFRONT_DOMAIN>/
+```
+
+Or do it all at once with `--step all` (default), which runs the orchestration above
+in dependency order. Bring up `cloudflared` on the Mac mini before running the full
+flow so the backend Lambda's `VISION_SERVICE_URL` resolves on the very first
+invocation.
 
 ## Teardown
 
@@ -142,3 +225,9 @@ If Lambda forwards but backend returns 404 (BACKEND_URL not set), update via
 | `403 SignatureDoesNotMatch` on S3 PUT | Pi clock drift | Sync NTP on Pi |
 | SNS subscriber not getting alerts | Subscription still in `PendingConfirmation` | Subscriber must click the AWS confirmation email; re-run `deploy.py --step sns` to re-issue if the subscription was removed |
 | Resources from previous lab session linger | Lab credit limit ~$100 | Run `teardown.py` between sessions to keep cost low |
+| `DBSubnetGroupNotFoundFault` on `--step rds` | voclabs default VPC sometimes lacks the auto-default DB subnet group | `deploy.py` auto-creates `guardianrack-rds-subnets` if missing — re-run |
+| `psycopg[binary]` wheel mismatch in Lambda image | base image is AL2023, needs `manylinux_2_28_x86_64` | already pinned in `backend/requirements.txt`; rebuild image |
+| Lambda cold-start exceeds 5s | first invocation after deploy / long idle | check the EventBridge prewarm rule (`--step prewarm`) is enabled |
+| CloudFront returns stale SPA after `--frontend-sync` | edge cache TTL not yet expired | `aws cloudfront create-invalidation --distribution-id ... --paths '/*'` is already done by `--frontend-sync`; allow ~30s for invalidation to propagate |
+| `RDS_MASTER_PASSWORD missing` on `--step rds` | env not set | edit `infra/.env`; re-run |
+| Backend Lambda returns 500 on first call after lab session | RDS public endpoint changed IP, or SG was reset | re-run `--step rds` (idempotent) and `--rebuild-backend-image` |

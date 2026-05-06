@@ -75,6 +75,14 @@ def load_env() -> dict[str, str]:
         "BACKEND_URL", "BACKEND_API_KEY",
         "SES_SENDER_EMAIL", "SES_RECIPIENT_TEST",
         "SNS_ALERT_TOPIC_NAME", "SNS_ALERT_RECIPIENTS",
+        # New keys for the AWS deployment plan (RDS / backend Lambda / SPA / CloudFront).
+        "RDS_INSTANCE_ID", "RDS_DB_NAME", "RDS_MASTER_USER", "RDS_MASTER_PASSWORD",
+        "RDS_SG_NAME",
+        "ECR_REPO_NAME",
+        "BACKEND_LAMBDA_NAME", "BACKEND_LAMBDA_MEMORY_MB", "BACKEND_LAMBDA_TIMEOUT_SECONDS",
+        "VISION_TUNNEL_HOSTNAME", "VISION_MATCH_THRESHOLD",
+        "WEB_BUCKET", "CLOUDFRONT_COMMENT",
+        "PREWARM_RULE_NAME", "PREWARM_SCHEDULE",
     ):
         if os.environ.get(k):
             env[k] = os.environ[k]
@@ -381,6 +389,578 @@ def verify_ses(env: dict[str, str]) -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# RDS Postgres (db.t4g.micro Single-AZ, publicly accessible)
+# ---------------------------------------------------------------------------
+#
+# Hackathon-only network model: RDS gets a public endpoint with a custom SG
+# allowing 0.0.0.0/0:5432, master password rotated per-deploy, TLS forced via
+# `sslmode=require` on the client side. Eliminates the $32/mo NAT Gateway that
+# would otherwise be needed for Lambda-in-VPC -> RDS-in-VPC. Production rewrite
+# would put RDS in a private subnet + Lambda in same VPC + interface endpoints.
+
+
+def _ensure_rds_security_group(env: dict[str, str]) -> str:
+    """Find or create the RDS security group in the default VPC."""
+    region = env["AWS_REGION"]
+    sg_name = env.get("RDS_SG_NAME", "guardianrack-rds-sg")
+    ec2 = boto3.client("ec2", region_name=region)
+    # Default VPC
+    vpcs = ec2.describe_vpcs(Filters=[{"Name": "isDefault", "Values": ["true"]}])["Vpcs"]
+    if not vpcs:
+        raise SystemExit("voclabs default VPC not found; cannot place RDS")
+    vpc_id = vpcs[0]["VpcId"]
+
+    existing = ec2.describe_security_groups(
+        Filters=[
+            {"Name": "vpc-id", "Values": [vpc_id]},
+            {"Name": "group-name", "Values": [sg_name]},
+        ]
+    )["SecurityGroups"]
+    if existing:
+        sg_id = existing[0]["GroupId"]
+        log.info("RDS SG %s already exists: %s", sg_name, sg_id)
+    else:
+        log.info("creating RDS SG %s in vpc %s", sg_name, vpc_id)
+        sg_id = ec2.create_security_group(
+            GroupName=sg_name,
+            Description="GuardianRack RDS Postgres ingress (5432 from anywhere, hackathon)",
+            VpcId=vpc_id,
+        )["GroupId"]
+
+    # Idempotent ingress: try authorize, ignore InvalidPermission.Duplicate
+    try:
+        ec2.authorize_security_group_ingress(
+            GroupId=sg_id,
+            IpPermissions=[
+                {
+                    "IpProtocol": "tcp",
+                    "FromPort": 5432,
+                    "ToPort": 5432,
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0", "Description": "GuardianRack hackathon RDS public ingress"}],
+                }
+            ],
+        )
+        log.info("authorized 0.0.0.0/0:5432 ingress on %s", sg_name)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "InvalidPermission.Duplicate":
+            raise
+    return sg_id
+
+
+def _ensure_default_db_subnet_group(env: dict[str, str]) -> str:
+    """voclabs default VPC sometimes lacks `default` DB subnet group; auto-create."""
+    region = env["AWS_REGION"]
+    rds = boto3.client("rds", region_name=region)
+    try:
+        rds.describe_db_subnet_groups(DBSubnetGroupName="default")
+        log.info("RDS default DB subnet group exists")
+        return "default"
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") not in {"DBSubnetGroupNotFoundFault"}:
+            raise
+    log.info("RDS default DB subnet group missing; creating guardianrack-rds-subnets")
+    ec2 = boto3.client("ec2", region_name=region)
+    subnets = ec2.describe_subnets(
+        Filters=[{"Name": "default-for-az", "Values": ["true"]}]
+    )["Subnets"]
+    if len(subnets) < 2:
+        raise SystemExit("voclabs default VPC has <2 default subnets; cannot create RDS subnet group")
+    subnet_ids = [s["SubnetId"] for s in subnets]
+    rds.create_db_subnet_group(
+        DBSubnetGroupName="guardianrack-rds-subnets",
+        DBSubnetGroupDescription="GuardianRack RDS subnets (auto, default-for-az)",
+        SubnetIds=subnet_ids,
+    )
+    return "guardianrack-rds-subnets"
+
+
+def ensure_rds(env: dict[str, str]) -> str:
+    """Create or reuse the RDS Postgres instance, return the connection endpoint."""
+    region = env["AWS_REGION"]
+    instance_id = env.get("RDS_INSTANCE_ID", "guardianrack-postgres")
+    db_name = env.get("RDS_DB_NAME", "guardianrack")
+    master_user = env.get("RDS_MASTER_USER", "guardianrack")
+    master_password = required(env, "RDS_MASTER_PASSWORD")
+    rds = boto3.client("rds", region_name=region)
+
+    sg_id = _ensure_rds_security_group(env)
+    subnet_group = _ensure_default_db_subnet_group(env)
+
+    try:
+        existing = rds.describe_db_instances(DBInstanceIdentifier=instance_id)["DBInstances"][0]
+        status = existing.get("DBInstanceStatus")
+        log.info("RDS %s already exists (status=%s)", instance_id, status)
+        if status in {"stopped", "stopping"}:
+            log.info("RDS instance is stopped; starting it")
+            rds.start_db_instance(DBInstanceIdentifier=instance_id)
+            rds.get_waiter("db_instance_available").wait(DBInstanceIdentifier=instance_id)
+            existing = rds.describe_db_instances(DBInstanceIdentifier=instance_id)["DBInstances"][0]
+        endpoint = existing["Endpoint"]["Address"]
+        port = existing["Endpoint"]["Port"]
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "DBInstanceNotFound":
+            raise
+        log.info("creating RDS %s (db.t4g.micro Single-AZ, publicly accessible)", instance_id)
+        rds.create_db_instance(
+            DBInstanceIdentifier=instance_id,
+            DBInstanceClass="db.t4g.micro",
+            Engine="postgres",
+            EngineVersion="16.4",
+            AllocatedStorage=20,
+            StorageType="gp3",
+            StorageEncrypted=True,
+            MasterUsername=master_user,
+            MasterUserPassword=master_password,
+            DBName=db_name,
+            VpcSecurityGroupIds=[sg_id],
+            DBSubnetGroupName=subnet_group,
+            PubliclyAccessible=True,
+            BackupRetentionPeriod=0,
+            DeletionProtection=False,
+            MultiAZ=False,
+            EnablePerformanceInsights=False,
+            CopyTagsToSnapshot=False,
+            Tags=[{"Key": "Project", "Value": "GuardianRack"}],
+        )
+        log.info("waiting for RDS to become available (~5-10 min on first creation)")
+        rds.get_waiter("db_instance_available").wait(DBInstanceIdentifier=instance_id)
+        existing = rds.describe_db_instances(DBInstanceIdentifier=instance_id)["DBInstances"][0]
+        endpoint = existing["Endpoint"]["Address"]
+        port = existing["Endpoint"]["Port"]
+
+    db_url = (
+        f"postgresql+psycopg://{master_user}:{master_password}"
+        f"@{endpoint}:{port}/{db_name}?sslmode=require"
+    )
+    env["RDS_ENDPOINT"] = endpoint
+    env["RDS_PORT"] = str(port)
+    env["DATABASE_URL"] = db_url
+    log.info("RDS endpoint: %s:%s db=%s user=%s", endpoint, port, db_name, master_user)
+    log.warning(
+        "DATABASE_URL written into env (in-memory). Run `python -m backend.scripts.reset_db` "
+        "from your laptop with this URL to bootstrap tables."
+    )
+    return db_url
+
+
+def stop_rds(env: dict[str, str]) -> None:
+    """Stop the RDS instance to save lab credit between hack sessions."""
+    region = env["AWS_REGION"]
+    instance_id = env.get("RDS_INSTANCE_ID", "guardianrack-postgres")
+    rds = boto3.client("rds", region_name=region)
+    try:
+        rds.stop_db_instance(DBInstanceIdentifier=instance_id)
+        log.info("RDS %s stop requested. Will auto-restart after 7 days.", instance_id)
+    except ClientError as exc:
+        log.warning("stop_db_instance failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# ECR repo + container build/push
+# ---------------------------------------------------------------------------
+
+
+def ensure_ecr(env: dict[str, str]) -> str:
+    """Return the ECR repository URI for the backend image, creating if needed."""
+    region = env["AWS_REGION"]
+    name = env.get("ECR_REPO_NAME", "guardianrack-backend")
+    ecr = boto3.client("ecr", region_name=region)
+    try:
+        repo = ecr.describe_repositories(repositoryNames=[name])["repositories"][0]
+        log.info("ECR repo %s already exists", name)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "RepositoryNotFoundException":
+            raise
+        log.info("creating ECR repo %s", name)
+        repo = ecr.create_repository(
+            repositoryName=name,
+            imageScanningConfiguration={"scanOnPush": False},
+            imageTagMutability="MUTABLE",
+        )["repository"]
+    uri = repo["repositoryUri"]
+    env["ECR_REPO_URI"] = uri
+    return uri
+
+
+def build_and_push_backend_image(env: dict[str, str]) -> str:
+    """Build backend Lambda container image, push to ECR, return the image URI."""
+    import subprocess
+
+    repo_uri = ensure_ecr(env)
+    region = env["AWS_REGION"]
+    project_root = HERE.parent
+    backend_dir = project_root / "backend"
+    if not (backend_dir / "Dockerfile.lambda").exists():
+        raise SystemExit("backend/Dockerfile.lambda not found")
+
+    # Tag with short git SHA when available, else `manual`.
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(project_root), "rev-parse", "--short", "HEAD"],
+            text=True,
+        ).strip()
+    except Exception:
+        sha = "manual"
+    tag = f"{repo_uri}:{sha}"
+
+    log.info("docker login -> ECR %s", repo_uri.split("/")[0])
+    pwd = subprocess.check_output(
+        ["aws", "ecr", "get-login-password", "--region", region], text=True
+    ).strip()
+    subprocess.run(
+        ["docker", "login", "--username", "AWS", "--password-stdin", repo_uri.split("/")[0]],
+        input=pwd, text=True, check=True,
+    )
+
+    log.info("docker build -> %s", tag)
+    subprocess.run(
+        ["docker", "build", "-f", "Dockerfile.lambda", "-t", tag, "."],
+        cwd=str(backend_dir), check=True,
+    )
+    subprocess.run(["docker", "push", tag], check=True)
+    log.info("pushed %s", tag)
+    env["BACKEND_IMAGE_URI"] = tag
+    return tag
+
+
+# ---------------------------------------------------------------------------
+# Backend Lambda + Function URL
+# ---------------------------------------------------------------------------
+
+
+def _backend_lambda_env(env: dict[str, str]) -> dict[str, str]:
+    """Env vars for the FastAPI backend Lambda."""
+    out = {
+        "DATABASE_URL": env.get("DATABASE_URL", ""),
+        "USE_AWS": "true",
+        "AWS_S3_BUCKET": env.get("S3_BUCKET", ""),
+        "CLOUDFRONT_DOMAIN": env.get("CLOUDFRONT_DOMAIN", ""),
+        "VISION_SERVICE_URL": env.get("VISION_TUNNEL_HOSTNAME", ""),
+        "CORS_ORIGINS": env.get("CORS_ORIGINS", ""),
+        "SNS_ALERT_TOPIC_ARN": env.get("SNS_ALERT_TOPIC_ARN", ""),
+        "IOT_TOPIC_PREFIX": env.get("IOT_TOPIC_PREFIX", "guardianrack"),
+        "UPLOAD_DIR": "/tmp/uploads",
+        "LOG_LEVEL": env.get("LOG_LEVEL", "INFO"),
+    }
+    if env.get("VISION_MATCH_THRESHOLD"):
+        out["VISION_MATCH_THRESHOLD"] = env["VISION_MATCH_THRESHOLD"]
+    if env.get("BACKEND_API_KEY"):
+        out["BACKEND_API_KEY"] = env["BACKEND_API_KEY"]
+    # Strip empty values: Lambda rejects empty strings on some keys.
+    return {k: v for k, v in out.items() if v}
+
+
+def ensure_backend_lambda(env: dict[str, str]) -> str:
+    """Create or update the FastAPI backend Lambda from the ECR image."""
+    region = env["AWS_REGION"]
+    name = env.get("BACKEND_LAMBDA_NAME", "guardianrack-backend")
+    role_arn = required(env, "LAB_ROLE_ARN")
+    image_uri = env.get("BACKEND_IMAGE_URI") or build_and_push_backend_image(env)
+    timeout = int(env.get("BACKEND_LAMBDA_TIMEOUT_SECONDS", "30"))
+    # 1769 MiB = full vCPU; cuts cold-start ~3-5s -> ~1.5s.
+    memory = int(env.get("BACKEND_LAMBDA_MEMORY_MB", "1769"))
+    env_vars = _backend_lambda_env(env)
+
+    lam = boto3.client("lambda", region_name=region)
+    try:
+        meta = lam.get_function(FunctionName=name)
+        log.info("backend lambda %s exists; updating image + config", name)
+        lam.update_function_code(FunctionName=name, ImageUri=image_uri, Publish=False)
+        _wait_lambda_idle(lam, name)
+        lam.update_function_configuration(
+            FunctionName=name,
+            Role=role_arn,
+            Timeout=timeout,
+            MemorySize=memory,
+            Environment={"Variables": env_vars},
+        )
+        _wait_lambda_idle(lam, name)
+        arn = meta["Configuration"]["FunctionArn"]
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
+            raise
+        log.info("creating backend lambda %s (image=%s)", name, image_uri)
+        meta = lam.create_function(
+            FunctionName=name,
+            PackageType="Image",
+            Code={"ImageUri": image_uri},
+            Role=role_arn,
+            Timeout=timeout,
+            MemorySize=memory,
+            Publish=True,
+            Environment={"Variables": env_vars},
+            Architectures=["x86_64"],
+        )
+        _wait_lambda_idle(lam, name)
+        arn = meta["FunctionArn"]
+    env["BACKEND_LAMBDA_ARN"] = arn
+
+    # Function URL (public, no auth — backed by the X-API-Key header check).
+    cors_cfg = {
+        "AllowOrigins": ["*"],
+        "AllowMethods": ["*"],
+        "AllowHeaders": ["*"],
+        "AllowCredentials": False,
+        "MaxAge": 86400,
+    }
+    cf_origin = env.get("CLOUDFRONT_DOMAIN")
+    if cf_origin:
+        cors_cfg["AllowOrigins"] = [f"https://{cf_origin}"]
+        cors_cfg["AllowCredentials"] = True
+    try:
+        url_cfg = lam.get_function_url_config(FunctionName=name)
+        log.info("function url already configured: %s", url_cfg["FunctionUrl"])
+        lam.update_function_url_config(
+            FunctionName=name,
+            AuthType="NONE",
+            Cors=cors_cfg,
+            InvokeMode="BUFFERED",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
+            raise
+        log.info("creating function URL")
+        url_cfg = lam.create_function_url_config(
+            FunctionName=name,
+            AuthType="NONE",
+            Cors=cors_cfg,
+            InvokeMode="BUFFERED",
+        )
+    # Permission so anyone can invoke via the Function URL.
+    try:
+        lam.add_permission(
+            FunctionName=name,
+            StatementId="FunctionURLAllowPublicAccess",
+            Action="lambda:InvokeFunctionUrl",
+            Principal="*",
+            FunctionUrlAuthType="NONE",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ResourceConflictException":
+            raise
+    env["BACKEND_FUNCTION_URL"] = url_cfg["FunctionUrl"].rstrip("/")
+    log.info("backend Function URL: %s", env["BACKEND_FUNCTION_URL"])
+    return env["BACKEND_FUNCTION_URL"]
+
+
+# ---------------------------------------------------------------------------
+# S3 web bucket + CloudFront
+# ---------------------------------------------------------------------------
+
+
+def ensure_web_bucket(env: dict[str, str]) -> str:
+    """Public-read S3 bucket configured as static website (separate from event-images bucket)."""
+    region = env["AWS_REGION"]
+    bucket = env.get("WEB_BUCKET") or f"guardianrack-web-{env['AWS_ACCOUNT_ID']}"
+    env["WEB_BUCKET"] = bucket
+    s3 = boto3.client("s3", region_name=region)
+    try:
+        s3.head_bucket(Bucket=bucket)
+        log.info("web bucket %s already exists", bucket)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in {"404", "NoSuchBucket", "NotFound"}:
+            kwargs: dict = {"Bucket": bucket}
+            if region != "us-east-1":
+                kwargs["CreateBucketConfiguration"] = {"LocationConstraint": region}
+            s3.create_bucket(**kwargs)
+            log.info("created web bucket %s", bucket)
+        else:
+            raise
+    s3.put_public_access_block(
+        Bucket=bucket,
+        PublicAccessBlockConfiguration={
+            "BlockPublicAcls": False, "IgnorePublicAcls": False,
+            "BlockPublicPolicy": False, "RestrictPublicBuckets": False,
+        },
+    )
+    s3.put_bucket_website(
+        Bucket=bucket,
+        WebsiteConfiguration={
+            "IndexDocument": {"Suffix": "index.html"},
+            "ErrorDocument": {"Key": "index.html"},
+        },
+    )
+    s3.put_bucket_policy(
+        Bucket=bucket,
+        Policy=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Sid": "PublicReadGetObject",
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "s3:GetObject",
+                "Resource": f"arn:aws:s3:::{bucket}/*",
+            }],
+        }),
+    )
+    env["WEB_BUCKET_WEBSITE_ENDPOINT"] = f"{bucket}.s3-website-{region}.amazonaws.com"
+    log.info("web bucket configured (public-read static-site, fallback to /index.html)")
+    return bucket
+
+
+def ensure_cloudfront(env: dict[str, str]) -> str:
+    """Create or reuse a CloudFront distribution in front of the SPA bucket."""
+    region = env["AWS_REGION"]
+    comment = env.get("CLOUDFRONT_COMMENT", "guardianrack-spa")
+    cf = boto3.client("cloudfront", region_name="us-east-1")  # cf is global
+    bucket = env.get("WEB_BUCKET") or f"guardianrack-web-{env['AWS_ACCOUNT_ID']}"
+    origin_domain = f"{bucket}.s3-website-{region}.amazonaws.com"
+
+    found = None
+    paginator = cf.get_paginator("list_distributions")
+    for page in paginator.paginate():
+        for item in (page.get("DistributionList", {}).get("Items") or []):
+            if item.get("Comment") == comment:
+                found = item
+                break
+        if found:
+            break
+
+    cache_behavior = {
+        "TargetOriginId": "s3-spa-origin",
+        "ViewerProtocolPolicy": "redirect-to-https",
+        "AllowedMethods": {
+            "Quantity": 3,
+            "Items": ["GET", "HEAD", "OPTIONS"],
+            "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]},
+        },
+        "Compress": True,
+        # Managed-CachingOptimized + Managed-CORS-S3Origin
+        "CachePolicyId": "658327ea-f89d-4fab-a63d-7e88639e58f6",
+        "OriginRequestPolicyId": "88a5eaf4-2fd4-4709-b370-b4c650ea3fcf",
+    }
+    origin_config = {
+        "Id": "s3-spa-origin",
+        "DomainName": origin_domain,
+        "CustomOriginConfig": {
+            "HTTPPort": 80,
+            "HTTPSPort": 443,
+            "OriginProtocolPolicy": "http-only",
+            "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
+            "OriginReadTimeout": 30,
+            "OriginKeepaliveTimeout": 5,
+        },
+    }
+    error_responses = {
+        "Quantity": 2,
+        "Items": [
+            {"ErrorCode": 403, "ResponsePagePath": "/index.html", "ResponseCode": "200", "ErrorCachingMinTTL": 0},
+            {"ErrorCode": 404, "ResponsePagePath": "/index.html", "ResponseCode": "200", "ErrorCachingMinTTL": 0},
+        ],
+    }
+    if found:
+        dist_id = found["Id"]
+        log.info("cloudfront distribution exists: %s", dist_id)
+    else:
+        log.info("creating cloudfront distribution (origin=%s, comment=%s)", origin_domain, comment)
+        resp = cf.create_distribution(
+            DistributionConfig={
+                "CallerReference": f"guardianrack-{int(time.time())}",
+                "Comment": comment,
+                "Enabled": True,
+                "Origins": {"Quantity": 1, "Items": [origin_config]},
+                "DefaultCacheBehavior": cache_behavior,
+                "DefaultRootObject": "index.html",
+                "CustomErrorResponses": error_responses,
+                "PriceClass": "PriceClass_100",
+                "ViewerCertificate": {"CloudFrontDefaultCertificate": True},
+                "HttpVersion": "http2",
+                "IsIPV6Enabled": True,
+            }
+        )
+        found = resp["Distribution"]
+        dist_id = found["Id"]
+    env["CLOUDFRONT_DISTRIBUTION_ID"] = dist_id
+    env["CLOUDFRONT_DOMAIN"] = found["DomainName"]
+    log.info("cloudfront ready: %s -> %s", dist_id, env["CLOUDFRONT_DOMAIN"])
+    return env["CLOUDFRONT_DOMAIN"]
+
+
+# ---------------------------------------------------------------------------
+# EventBridge prewarm rule (rate(4 minutes) -> backend Lambda /health)
+# ---------------------------------------------------------------------------
+
+
+def ensure_prewarm_rule(env: dict[str, str]) -> None:
+    """Hit the backend Lambda every 4 min so cold starts don't spike during demo."""
+    region = env["AWS_REGION"]
+    rule_name = env.get("PREWARM_RULE_NAME", "guardianrack-backend-prewarm")
+    schedule = env.get("PREWARM_SCHEDULE", "rate(4 minutes)")
+    backend_arn = env.get("BACKEND_LAMBDA_ARN")
+    if not backend_arn:
+        log.warning("BACKEND_LAMBDA_ARN missing; skipping prewarm rule")
+        return
+
+    events = boto3.client("events", region_name=region)
+    log.info("ensuring EventBridge rule %s (%s)", rule_name, schedule)
+    events.put_rule(Name=rule_name, ScheduleExpression=schedule, State="ENABLED")
+    # Mangum-friendly Function URL synthetic event with /health path.
+    target_input = json.dumps({
+        "version": "2.0",
+        "rawPath": "/health",
+        "requestContext": {
+            "http": {"method": "GET", "path": "/health", "protocol": "HTTP/1.1"},
+        },
+        "headers": {"host": "prewarm.local"},
+    })
+    events.put_targets(
+        Rule=rule_name,
+        Targets=[{"Id": "backend", "Arn": backend_arn, "Input": target_input}],
+    )
+    lam = boto3.client("lambda", region_name=region)
+    try:
+        lam.add_permission(
+            FunctionName=env.get("BACKEND_LAMBDA_NAME", "guardianrack-backend"),
+            StatementId="EventBridgePrewarmInvoke",
+            Action="lambda:InvokeFunction",
+            Principal="events.amazonaws.com",
+            SourceArn=f"arn:aws:events:{region}:{env['AWS_ACCOUNT_ID']}:rule/{rule_name}",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ResourceConflictException":
+            raise
+
+
+# ---------------------------------------------------------------------------
+# Frontend build + sync to S3 + CloudFront invalidation
+# ---------------------------------------------------------------------------
+
+
+def frontend_sync(env: dict[str, str]) -> None:
+    """Run npm run build with VITE_API_BASE, sync dist/ to S3, invalidate CloudFront."""
+    import subprocess
+
+    project_root = HERE.parent
+    frontend_dir = project_root / "frontend"
+    if not (frontend_dir / "package.json").exists():
+        raise SystemExit("frontend/package.json not found")
+
+    backend_url = env.get("BACKEND_FUNCTION_URL")
+    if not backend_url:
+        raise SystemExit("BACKEND_FUNCTION_URL not set; deploy the backend Lambda first")
+    bucket = env.get("WEB_BUCKET") or f"guardianrack-web-{env['AWS_ACCOUNT_ID']}"
+    dist_id = env.get("CLOUDFRONT_DISTRIBUTION_ID")
+
+    log.info("building frontend with VITE_API_BASE=%s", backend_url)
+    build_env = os.environ.copy()
+    build_env["VITE_API_BASE"] = backend_url
+    subprocess.run(["npm", "run", "build"], cwd=str(frontend_dir), env=build_env, check=True, shell=os.name == "nt")
+
+    log.info("aws s3 sync dist/ -> s3://%s/", bucket)
+    subprocess.run(
+        ["aws", "s3", "sync", "dist/", f"s3://{bucket}/", "--delete", "--region", env["AWS_REGION"]],
+        cwd=str(frontend_dir), check=True,
+    )
+    if dist_id:
+        log.info("creating cloudfront invalidation /*")
+        subprocess.run(
+            ["aws", "cloudfront", "create-invalidation", "--distribution-id", dist_id, "--paths", "/*"],
+            check=True,
+        )
+
+
 def ensure_sns_alert_topic(env: dict[str, str]) -> str | None:
     """Create the alert topic + subscribe configured emails. voclabs allows SNS."""
     name = env.get("SNS_ALERT_TOPIC_NAME", "").strip()
@@ -427,7 +1007,9 @@ def ensure_sns_alert_topic(env: dict[str, str]) -> str | None:
 
 
 def deploy_all(env: dict[str, str]) -> None:
+    """Full deploy: existing event-ingestion stack + new backend / SPA / RDS pieces."""
     assert_voclabs(env)
+    # Existing event-ingestion stack
     ensure_bucket(env)
     ensure_dlq(env)
     ensure_lambda(env)
@@ -437,6 +1019,33 @@ def deploy_all(env: dict[str, str]) -> None:
     ensure_iot_rule(env, env["IOT_RULE_UPLOAD_REQUEST"], IOT_DIR / "rule_upload_request.json")
     ensure_sns_alert_topic(env)
     verify_ses(env)  # best-effort; voclabs blocks SES but kept for non-lab accounts
+
+    # New AWS deployment stack (RDS, backend Lambda, SPA, CloudFront, prewarm).
+    if env.get("RDS_MASTER_PASSWORD"):
+        ensure_rds(env)
+    else:
+        log.info("RDS_MASTER_PASSWORD not set; skipping RDS provisioning")
+    ensure_web_bucket(env)
+    ensure_cloudfront(env)
+    if not env.get("BACKEND_IMAGE_URI") and (HERE.parent / "backend" / "Dockerfile.lambda").exists():
+        build_and_push_backend_image(env)
+    if env.get("DATABASE_URL") and env.get("BACKEND_IMAGE_URI"):
+        ensure_backend_lambda(env)
+        # Point Pi forwarder Lambda at the new backend Function URL.
+        env["BACKEND_URL"] = env["BACKEND_FUNCTION_URL"]
+        lam = boto3.client("lambda", region_name=env["AWS_REGION"])
+        log.info("repointing Pi forwarder %s BACKEND_URL=%s", env["LAMBDA_FUNCTION_NAME"], env["BACKEND_URL"])
+        lam.update_function_configuration(
+            FunctionName=env["LAMBDA_FUNCTION_NAME"],
+            Environment={"Variables": lambda_env(env)},
+        )
+        _wait_lambda_idle(lam, env["LAMBDA_FUNCTION_NAME"])
+        ensure_prewarm_rule(env)
+    else:
+        log.info(
+            "skipping backend Lambda provisioning (DATABASE_URL=%s, BACKEND_IMAGE_URI=%s)",
+            bool(env.get("DATABASE_URL")), bool(env.get("BACKEND_IMAGE_URI")),
+        )
     print_summary(env)
 
 
@@ -462,22 +1071,75 @@ def print_summary(env: dict[str, str]) -> None:
         "IOT_RULE_PI_EVENTS", "IOT_RULE_UPLOAD_REQUEST",
         "SNS_ALERT_TOPIC_ARN",
         "BACKEND_URL",
+        "RDS_ENDPOINT", "RDS_PORT",
+        "ECR_REPO_URI", "BACKEND_IMAGE_URI",
+        "BACKEND_LAMBDA_ARN", "BACKEND_FUNCTION_URL",
+        "WEB_BUCKET", "CLOUDFRONT_DISTRIBUTION_ID", "CLOUDFRONT_DOMAIN",
     ):
         v = env.get(k, "(unset)")
+        # Hide DATABASE_URL master password
+        if k == "DATABASE_URL" and v != "(unset)":
+            v = "(set; sslmode=require)"
         print(f"  {k:25s} = {v}")
     print()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Deploy GuardianRack AWS stack (voclabs friendly).")
-    parser.add_argument("--step", choices=["bucket", "dlq", "lambda", "rules", "sns", "ses", "all"], default="all")
-    parser.add_argument("--update-backend-url", help="Update Lambda BACKEND_URL env var only (e.g. fresh cloudflared tunnel)")
+    parser.add_argument(
+        "--step",
+        choices=[
+            "bucket", "dlq", "lambda", "rules", "sns", "ses",
+            "rds", "ecr", "build-backend", "backend-lambda",
+            "web-bucket", "cloudfront", "prewarm",
+            "all",
+        ],
+        default="all",
+    )
+    parser.add_argument("--update-backend-url", help="Update Pi forwarder Lambda BACKEND_URL env var only (e.g. fresh cloudflared tunnel)")
+    parser.add_argument("--rebuild-backend-image", action="store_true", help="Force rebuild + push of the backend Lambda image, then update the Lambda")
+    parser.add_argument("--frontend-sync", action="store_true", help="npm run build the SPA + sync to S3 + CloudFront invalidate")
+    parser.add_argument("--stop-rds", action="store_true", help="Stop the RDS instance to save lab credit between hack sessions")
     args = parser.parse_args()
     env = load_env()
     env.setdefault("AWS_REGION", "us-east-1")
 
     if args.update_backend_url:
         update_backend_url(env, args.update_backend_url)
+        return 0
+
+    if args.stop_rds:
+        assert_voclabs(env)
+        stop_rds(env)
+        return 0
+
+    if args.rebuild_backend_image:
+        assert_voclabs(env)
+        # Repopulate context required to update the Lambda config
+        if env.get("RDS_MASTER_PASSWORD"):
+            ensure_rds(env)
+        ensure_web_bucket(env)
+        ensure_cloudfront(env)
+        build_and_push_backend_image(env)
+        ensure_backend_lambda(env)
+        print_summary(env)
+        return 0
+
+    if args.frontend_sync:
+        assert_voclabs(env)
+        ensure_web_bucket(env)
+        ensure_cloudfront(env)
+        # We need BACKEND_FUNCTION_URL — fetch from the existing Lambda config.
+        lam = boto3.client("lambda", region_name=env["AWS_REGION"])
+        try:
+            cfg = lam.get_function_url_config(
+                FunctionName=env.get("BACKEND_LAMBDA_NAME", "guardianrack-backend")
+            )
+            env["BACKEND_FUNCTION_URL"] = cfg["FunctionUrl"].rstrip("/")
+        except ClientError as exc:
+            raise SystemExit(f"backend Lambda Function URL not found: {exc}")
+        frontend_sync(env)
+        print_summary(env)
         return 0
 
     if args.step == "all":
@@ -503,6 +1165,33 @@ def main() -> int:
         ensure_sns_alert_topic(env)
     elif args.step == "ses":
         verify_ses(env)
+    elif args.step == "rds":
+        ensure_rds(env)
+    elif args.step == "ecr":
+        ensure_ecr(env)
+    elif args.step == "build-backend":
+        build_and_push_backend_image(env)
+    elif args.step == "backend-lambda":
+        ensure_web_bucket(env)
+        ensure_cloudfront(env)
+        if not env.get("BACKEND_IMAGE_URI"):
+            build_and_push_backend_image(env)
+        if env.get("RDS_MASTER_PASSWORD") and not env.get("DATABASE_URL"):
+            ensure_rds(env)
+        ensure_backend_lambda(env)
+    elif args.step == "web-bucket":
+        ensure_web_bucket(env)
+    elif args.step == "cloudfront":
+        ensure_web_bucket(env)
+        ensure_cloudfront(env)
+    elif args.step == "prewarm":
+        # Need the backend Lambda ARN — look it up.
+        lam = boto3.client("lambda", region_name=env["AWS_REGION"])
+        cfg = lam.get_function(
+            FunctionName=env.get("BACKEND_LAMBDA_NAME", "guardianrack-backend")
+        )["Configuration"]
+        env["BACKEND_LAMBDA_ARN"] = cfg["FunctionArn"]
+        ensure_prewarm_rule(env)
     print_summary(env)
     return 0
 
