@@ -99,7 +99,11 @@ dino:
   inference:
     model: facebook/dinov2-base
     weights:
-    local_files_only: true
+    # First service start downloads weights from huggingface.co into the local
+    # HF cache (~/.cache/huggingface). Subsequent starts read from cache —
+    # `transformers` does not redownload. Flip to `true` after the cache is
+    # warm if you want to enforce offline mode.
+    local_files_only: false
 
 masking:
   backend: none # none | sam | grabcut
