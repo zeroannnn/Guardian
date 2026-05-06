@@ -64,7 +64,7 @@ class IdentifyRequest(BaseModel):
             "When absent, falls back to plain CLIP cosine via `gallery`."
         ),
     )
-    threshold: float = 0.55
+    threshold: float | None = None
 
 
 class IdentifiedUmbrellaOut(BaseModel):

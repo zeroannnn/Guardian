@@ -6,3 +6,7 @@ PyYAML
 ultralytics
 open-clip-torch
 torch
+transformers
+opencv-python
+# Optional for `masking.backend=sam`; also needs a local SAM checkpoint.
+# segment-anything

@@ -18,9 +18,6 @@ from vision.api_models import (
 from vision.pipeline import Detection, RegisterResult, ScanResult, UmbrellaPipeline
 
 
-MODEL_VERSION = "yolo11s+clip-vit-b32"
-
-
 def _validate_image_path(image_path: str) -> str:
     path = Path(image_path)
     if not path.exists():
@@ -54,7 +51,7 @@ def _register_to_response(result: RegisterResult) -> RegisterResponse:
         detection=_detection_to_out(result.detection),
         used_fallback=bool(result.used_fallback),
         latency_ms=float(result.latency_ms),
-        model_version=MODEL_VERSION,
+        model_version=get_pipeline().model_version,
     )
 
 
@@ -79,7 +76,7 @@ def _scan_to_response(result: ScanResult) -> ScanResponse:
         num_detected=int(result.num_detected),
         umbrellas=umbrellas,
         latency_ms=float(result.latency_ms),
-        model_version=MODEL_VERSION,
+        model_version=get_pipeline().model_version,
     )
 
 
@@ -116,7 +113,7 @@ def _identify_to_response(result: ScanResult, threshold: float) -> IdentifyRespo
         threshold=float(threshold),
         matches=matches,
         latency_ms=float(result.latency_ms),
-        model_version=MODEL_VERSION,
+        model_version=get_pipeline().model_version,
     )
 
 
@@ -126,10 +123,11 @@ def get_pipeline() -> UmbrellaPipeline:
 
 
 def health() -> HealthResponse:
+    pipe = get_pipeline() if get_pipeline.cache_info().currsize > 0 else None
     return HealthResponse(
         ok=True,
-        model_loaded=get_pipeline.cache_info().currsize > 0,
-        model_version=MODEL_VERSION,
+        model_loaded=pipe is not None,
+        model_version=pipe.model_version if pipe is not None else "not-loaded",
     )
 
 
@@ -148,17 +146,18 @@ def scan_image(image_path: str) -> ScanResponse:
 def identify_image(
     image_path: str,
     gallery: dict[str, list[float]],
-    threshold: float = 0.55,
+    threshold: float | None = None,
     gallery_features: dict[str, dict[str, list[float]]] | None = None,
 ) -> IdentifyResponse:
     pipe = get_pipeline()
+    actual_threshold = pipe.match_threshold(threshold)
     result = pipe.scan_and_identify(
         _validate_image_path(image_path),
         gallery,
-        threshold=threshold,
+        threshold=actual_threshold,
         gallery_features=gallery_features,
     )
-    return _identify_to_response(result, threshold)
+    return _identify_to_response(result, actual_threshold)
 
 
 def compare_images(image_path_a: str, image_path_b: str) -> CompareResponse:
@@ -170,7 +169,7 @@ def compare_images(image_path_a: str, image_path_b: str) -> CompareResponse:
     return CompareResponse(
         success=True,
         similarity=float(similarity),
-        model_version=MODEL_VERSION,
+        model_version=pipe.model_version,
     )
 
 
@@ -185,7 +184,7 @@ def scan_image_dict(image_path: str) -> dict[str, Any]:
 def identify_image_dict(
     image_path: str,
     gallery: dict[str, list[float]],
-    threshold: float = 0.55,
+    threshold: float | None = None,
     gallery_features: dict[str, dict[str, list[float]]] | None = None,
 ) -> dict[str, Any]:
     return identify_image(image_path, gallery, threshold, gallery_features).model_dump()

@@ -1,8 +1,12 @@
-"""Plan A item 1: threshold calibration helper.
+"""Threshold calibration helper (works with whichever embedding backend is active).
 
-Read a CSV of labelled image pairs, compute CLIP cosine + HSV cosine for each,
-print histograms of true-match vs false-match scores, and suggest an empirical
-threshold that maximises the gap between the two distributions.
+Read a CSV of labelled image pairs, compute embedding cosine + HSV cosine for
+each, print histograms of true-match vs false-match scores, and suggest an
+empirical threshold that maximises the gap between the two distributions.
+
+The script honours `embedding.backend` from `vision/configs.yaml` (clip or
+dino) and uses the matching ambiguity band + fuse weights configured for that
+backend, so calibration output is consistent with what the live pipeline does.
 
 CSV format (no header):
 
@@ -19,10 +23,10 @@ Run from repo root:
     .venv\\Scripts\\python.exe vision/scripts/clip/calibrate_threshold.py pairs.csv
 
 Output:
-- Per-pair table (label, clip_cos, hist_cos, fused).
+- Per-pair table (label, embed_cos, hist_cos, fused).
 - Summary stats per class (mean ± std, min, max).
-- Threshold recommendation: largest CLIP cosine cutoff that keeps a chosen
-  recall floor (default 0.85) while minimising false positives.
+- Threshold recommendation: largest cutoff that keeps a chosen recall floor
+  (default 0.85) while minimising false positives.
 """
 from __future__ import annotations
 
@@ -36,24 +40,13 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from vision.pipeline import (  # noqa: E402  (path-fixup must come first)
-    AMBIGUITY_HI,
-    AMBIGUITY_LO,
-    FUSE_WEIGHT_CLIP,
-    FUSE_WEIGHT_HIST,
-    UmbrellaPipeline,
-)
+from vision.matching import cosine_sim, fused_match, hist_cosine  # noqa: E402
+from vision.pipeline import UmbrellaPipeline  # noqa: E402
 
 
 def _resolve(path_str: str) -> Path:
     p = Path(path_str)
     return p if p.is_absolute() else (ROOT / p)
-
-
-def _fused(clip_cos: float, hist_cos: float) -> float:
-    if clip_cos < AMBIGUITY_LO or clip_cos >= AMBIGUITY_HI:
-        return clip_cos
-    return round(FUSE_WEIGHT_CLIP * clip_cos + FUSE_WEIGHT_HIST * hist_cos, 4)
 
 
 def _histogram(values: list[float], bins: int = 10) -> str:
@@ -102,9 +95,10 @@ def _suggest_threshold(
 
 def calibrate(csv_path: Path, recall_floor: float, weights: str | None) -> None:
     pipe = UmbrellaPipeline(yolo_weights=weights)
+    backend = pipe.embedding_backend
     rows: list[tuple[str, str, str, float, float, float]] = []
-    same_clip: list[float] = []
-    diff_clip: list[float] = []
+    same_embed: list[float] = []
+    diff_embed: list[float] = []
     same_fused: list[float] = []
     diff_fused: list[float] = []
 
@@ -124,15 +118,17 @@ def calibrate(csv_path: Path, recall_floor: float, weights: str | None) -> None:
             except FileNotFoundError as exc:
                 print(f"[skip] {exc}", file=sys.stderr)
                 continue
-            clip_cos = pipe._cosine_sim(reg_a.embedding, reg_b.embedding)
-            hist_cos = pipe._hist_cosine(reg_a.hsv_histogram, reg_b.hsv_histogram)
-            fused = _fused(clip_cos, hist_cos)
-            rows.append((label, path_a, path_b, clip_cos, hist_cos, fused))
-            (same_clip if label == "same" else diff_clip).append(clip_cos)
+            embed_cos = cosine_sim(reg_a.embedding, reg_b.embedding)
+            hist_cos = hist_cosine(reg_a.hsv_histogram, reg_b.hsv_histogram)
+            fused, _, _ = fused_match(backend, embed_cos, hist_cos)
+            rows.append((label, path_a, path_b, embed_cos, hist_cos, fused))
+            (same_embed if label == "same" else diff_embed).append(embed_cos)
             (same_fused if label == "same" else diff_fused).append(fused)
 
+    print(f"\n# Calibrating against backend: {backend} (model_version={pipe.model_version})")
+
     print("\n# Per-pair scores")
-    print(f"{'label':6} {'clip':>8} {'hsv':>8} {'fused':>8}  pair")
+    print(f"{'label':6} {'embed':>8} {'hsv':>8} {'fused':>8}  pair")
     for label, a, b, c, h, f in sorted(rows, key=lambda r: (r[0], -r[3])):
         print(f"{label:6} {c:>8.4f} {h:>8.4f} {f:>8.4f}  {Path(a).name} <-> {Path(b).name}")
 
@@ -144,17 +140,17 @@ def calibrate(csv_path: Path, recall_floor: float, weights: str | None) -> None:
         std = statistics.pstdev(values) if len(values) > 1 else 0.0
         print(f"  {name}: n={len(values)} mean={mean:.4f} std={std:.4f} min={min(values):.4f} max={max(values):.4f}")
 
-    print("\n# Summary stats — CLIP cosine")
-    _summary("same", same_clip)
-    _summary("diff", diff_clip)
-    print("\n# Summary stats — fused (CLIP+HSV)")
+    print(f"\n# Summary stats — {backend} cosine")
+    _summary("same", same_embed)
+    _summary("diff", diff_embed)
+    print(f"\n# Summary stats — fused ({backend}+HSV)")
     _summary("same", same_fused)
     _summary("diff", diff_fused)
 
-    print("\n# CLIP cosine histogram — same pairs")
-    print(_histogram(same_clip))
-    print("\n# CLIP cosine histogram — diff pairs")
-    print(_histogram(diff_clip))
+    print(f"\n# {backend} cosine histogram — same pairs")
+    print(_histogram(same_embed))
+    print(f"\n# {backend} cosine histogram — diff pairs")
+    print(_histogram(diff_embed))
 
     print("\n# Threshold recommendations (using fused score)")
     for floor in (0.95, 0.90, 0.85, 0.80):

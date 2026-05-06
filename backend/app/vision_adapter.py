@@ -120,8 +120,10 @@ def identify_pi_scene(
     payload: dict[str, Any] = {
         "image_path": image_path,
         "gallery": gallery,
-        "threshold": threshold if threshold is not None else settings.vision_match_threshold,
     }
+    actual_threshold = threshold if threshold is not None else settings.vision_match_threshold
+    if actual_threshold is not None:
+        payload["threshold"] = actual_threshold
     if gallery_features:
         payload["gallery_features"] = gallery_features
     try:
@@ -144,17 +146,23 @@ def identify_pi_scene(
             "best_match_id": None,
             "secondary_score": 0.0,
             "num_detected": body.get("num_detected", 0),
+            "threshold": body.get("threshold"),
             "matches": [],
             "raw": body,
         }
 
     top = max(matches, key=lambda m: m.get("best_match_score", 0.0))
+    raw_top_score = 0.0
+    all_matches = top.get("all_matches") or []
+    if all_matches:
+        raw_top_score = max(float(match.get("score", 0.0)) for match in all_matches)
     return {
         "is_match": bool(top.get("is_match", False)),
-        "best_match_score": float(top.get("best_match_score", 0.0)),
+        "best_match_score": raw_top_score,
         "best_match_id": top.get("best_match_id"),
         "secondary_score": float(top.get("secondary_score", 0.0)),
         "num_detected": body.get("num_detected", 0),
+        "threshold": body.get("threshold"),
         "matches": matches,
         "raw": body,
     }
