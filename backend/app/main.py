@@ -41,9 +41,14 @@ settings.upload_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=settings.upload_dir), name="uploads")
 
 
-@app.on_event("startup")
-def on_startup() -> None:
-    Base.metadata.create_all(bind=engine)
+# DDL is idempotent (CREATE TABLE IF NOT EXISTS) and runs once at module import.
+# We do NOT use @app.on_event("startup") because:
+#   1. it's deprecated in FastAPI 0.110+
+#   2. on AWS Lambda + Mangum(lifespan="off") it never fires
+#   3. parallel cold-starts would race on first deploy; Postgres serializes via
+#      implicit DDL locks so the race is harmless but logs `relation already
+#      exists` warnings — module-import scope side-steps that.
+Base.metadata.create_all(bind=engine)
 
 
 @app.get("/health")
@@ -239,6 +244,67 @@ async def upload_session_photo(
 ) -> dict:
     session = get_session_or_404(db, session_id)
     session.phone_photo_url = await storage.save_upload(file, "phone_photos")
+    session.status = "photo_uploaded"
+    db.commit()
+    db.refresh(session)
+    return {
+        "session_id": session.id,
+        "phone_photo_url": session.phone_photo_url,
+        "status": session.status,
+    }
+
+
+@app.post("/api/sessions/{session_id}/photo/presign")
+def presign_session_photo(
+    session_id: str,
+    body: schemas.PresignRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Mint a presigned PUT URL so the phone can upload the photo directly to S3.
+
+    Bypasses the AWS Lambda Function URL 6 MiB request body cap. Used in the
+    cloud deployment path where the backend runs on Lambda. Frontend posts the
+    photo to ``put_url`` then calls PATCH /photo with ``object_key`` to record
+    it on the session.
+
+    Returns 501 when the storage backend is local (LocalStorage doesn't
+    support presign — frontend should fall back to the multipart endpoint).
+    """
+    session = get_session_or_404(db, session_id)
+    presigned = storage.presign_put(
+        prefix="phone_photos",
+        content_type=body.content_type,
+        expires_in=300,
+    )
+    if presigned is None:
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                "Direct upload not supported by current storage backend. "
+                "Use POST /api/sessions/{id}/photo with multipart instead."
+            ),
+        )
+    return {"session_id": session.id, **presigned}
+
+
+@app.patch("/api/sessions/{session_id}/photo")
+def patch_session_photo(
+    session_id: str,
+    body: schemas.PhotoCommit,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Record a previously presigned-uploaded photo against the session.
+
+    Companion to POST /photo/presign — the phone PUT the bytes directly to
+    S3, now we link the resulting object key into the session row.
+    """
+    session = get_session_or_404(db, session_id)
+    if not body.object_key.startswith("phone_photos/"):
+        raise HTTPException(
+            status_code=400,
+            detail="object_key must be inside the phone_photos/ prefix.",
+        )
+    session.phone_photo_url = storage.get_public_url(body.object_key)
     session.status = "photo_uploaded"
     db.commit()
     db.refresh(session)

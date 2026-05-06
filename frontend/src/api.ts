@@ -55,6 +55,16 @@ export type SessionCreate = {
   email: string;
 };
 
+type PhotoPresign = {
+  session_id: string;
+  put_url: string;
+  object_key: string;
+  public_url: string;
+  expires_at: string;
+  content_type: string;
+  required_headers: Record<string, string>;
+};
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -96,10 +106,46 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  uploadPhoto: (sessionId: string, file: File) => {
+  uploadPhoto: async (sessionId: string, file: File) => {
+    // Two paths:
+    //   1. Cloud (AWS Lambda Function URL: 6 MiB request cap) — presign + direct
+    //      PUT to S3 + PATCH to record.
+    //   2. Local dev (LocalStorage backend returns 501 on /photo/presign) —
+    //      fall back to the multipart upload path.
+    type CommitResponse = { session_id: string; phone_photo_url: string; status: string };
+    const contentType = file.type || 'image/jpeg';
+
+    let presigned: PhotoPresign | null = null;
+    try {
+      presigned = await request<PhotoPresign>(`/api/sessions/${sessionId}/photo/presign`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content_type: contentType }),
+      });
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.status !== 501) throw err;
+      // 501 = backend storage doesn't support presign (local dev). Fall through.
+    }
+
+    if (presigned) {
+      const putResp = await fetch(presigned.put_url, {
+        method: 'PUT',
+        headers: presigned.required_headers,
+        body: file,
+      });
+      if (!putResp.ok) {
+        throw new ApiError(putResp.status, `S3 PUT failed: ${putResp.status} ${putResp.statusText}`);
+      }
+      return request<CommitResponse>(`/api/sessions/${sessionId}/photo`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ object_key: presigned.object_key }),
+      });
+    }
+
     const data = new FormData();
     data.append('file', file);
-    return request<{ session_id: string; phone_photo_url: string; status: string }>(`/api/sessions/${sessionId}/photo`, {
+    return request<CommitResponse>(`/api/sessions/${sessionId}/photo`, {
       method: 'POST',
       body: data,
     });

@@ -4,12 +4,14 @@ Contract preserved across backends:
     async save_upload(file, prefix) -> public_url
     get_public_url(path) -> str
     get_local_path(public_url) -> Path | None    # for vision/service.py local reads
+    presign_put(prefix, content_type) -> dict | None  # phone -> S3 direct PUT
 
 Choose backend via ``USE_AWS=true``. CloudFront URL prefix optional via
 ``CLOUDFRONT_DOMAIN``. S3 puts objects with SSE-S3 default.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import re
@@ -48,6 +50,21 @@ class StorageBackend:
         """
         return None
 
+    def presign_put(
+        self,
+        prefix: str,
+        content_type: str,
+        expires_in: int = 300,
+    ) -> dict | None:
+        """Mint a one-shot presigned URL for direct client-to-storage upload.
+
+        Used to bypass the AWS Lambda Function URL 6 MiB request cap on phone
+        photo uploads. Returns ``{put_url, object_key, public_url, expires_at}``
+        or ``None`` when the backend doesn't support direct upload (LocalStorage
+        — caller falls back to the multipart save_upload path).
+        """
+        return None
+
 
 class LocalStorage(StorageBackend):
     def __init__(self) -> None:
@@ -79,10 +96,12 @@ class S3Storage(StorageBackend):
     def __init__(self) -> None:
         # Imported lazily so local dev doesn't need aioboto3 installed.
         import aioboto3
+        import boto3 as sync_boto3  # presign is sync; aioboto3 has no presigner
 
         self.bucket = settings.s3_bucket_name
         self.region = settings.aws_region
         self.session = aioboto3.Session()
+        self._sync_s3 = sync_boto3.client("s3", region_name=self.region)
 
     async def save_upload(self, file: UploadFile, prefix: str) -> str:
         prefix = _safe_prefix(prefix)
@@ -106,6 +125,45 @@ class S3Storage(StorageBackend):
     def get_local_path(self, public_url: str) -> Path | None:
         # S3 objects aren't local — caller downloads bytes via vision_adapter.
         return None
+
+    def presign_put(
+        self,
+        prefix: str,
+        content_type: str,
+        expires_in: int = 300,
+    ) -> dict | None:
+        prefix = _safe_prefix(prefix)
+        suffix = ".jpg"
+        if "/" in content_type:
+            ext = content_type.split("/", 1)[1].lower()
+            if ext in {"jpeg", "jpg"}:
+                suffix = ".jpg"
+            elif ext in {"png", "webp", "heic", "heif"}:
+                suffix = f".{ext}"
+        key = f"{prefix}/{uuid.uuid4().hex}{suffix}"
+        url = self._sync_s3.generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": self.bucket,
+                "Key": key,
+                "ContentType": content_type,
+                "ServerSideEncryption": "AES256",
+            },
+            ExpiresIn=expires_in,
+        )
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+        logger.info("presigned PUT minted: s3://%s/%s (exp %ds)", self.bucket, key, expires_in)
+        return {
+            "put_url": url,
+            "object_key": key,
+            "public_url": self.get_public_url(key),
+            "expires_at": expires_at.isoformat(),
+            "content_type": content_type,
+            "required_headers": {
+                "Content-Type": content_type,
+                "x-amz-server-side-encryption": "AES256",
+            },
+        }
 
 
 def _build_storage() -> StorageBackend:
