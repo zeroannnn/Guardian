@@ -90,3 +90,20 @@ class YoloDetector:
             return detections
         retry_conf = max(0.05, self.conf * RETRY_CONF_FACTOR)
         return self.detect_all(image, conf=retry_conf, imgsz=HIRES_IMGSZ, augment=True)
+
+    def detect_for_scan(self, image: Image.Image) -> list[Detection]:
+        """3-stage retry for scan/identify, matching register-time escalation.
+
+        Empirically the half-conf third stage is necessary for the hardest
+        cases (folded-black-umbrella under poor light) — IMG_2809-style
+        shots register fine via stage 3 but fail at stage 2 (conf<0.20 even
+        at imgsz=1280+aug). Without this, register/scan see different
+        domains and same-photo round-trips silently fail with similarity=0.
+
+        FP risk on busy production scenes is real but bounded: with the DINO
+        backend (default) inter-class cosine compresses to ~0, so any
+        hallucinated bbox produces an embedding that doesn't match any
+        registered umbrella above threshold (0.6). The cost is identify
+        latency on cluttered scenes (~5-7s instead of ~3.5s on CPU).
+        """
+        return self.detect_for_register(image)

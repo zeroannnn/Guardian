@@ -209,8 +209,8 @@ Pi uploads scene image or event image
 
 Detection policy：
 
-- `register(...)` 會在 YOLO 640/conf 預設偵測失敗時啟用 high-res + augment retry，因為手機註冊照通常只有一把傘，救回漏偵測很有價值。
-- `scan(...)` / `identify(...)` 不啟用 high-res retry，刻意與 `vision/scripts/yolo/inference.py` 對齊，只跑 `configs.yaml` 的 `yolo.inference.{conf,imgsz}`。原因是 Pi scene 背景複雜，high-res + augment 容易產生巨大 false-positive bbox，污染後面的 embedding similarity。
+- `register(...)` 跟 `scan(...)` / `identify(...)` 都啟用同一套 3-stage retry：default → `imgsz=1280+augment` → `half-conf+1280+augment`。register/scan 對稱很重要，否則同張手機 close-up 註冊得了但 Pi 端掃描不到（IMG_2808/2809 級別的 folded-black-umbrella 需要 stage 3 才偵測得到 conf~0.19 的 bbox）。
+- 為什麼接受 production scene 的 FP 風險：用 DINO backend（default）inter-class cosine 壓到 ~0，hallucinated bbox 的 embedding 對 registered umbrella 通常 <<0.6 threshold，不會誤判。代價是 cluttered scene 的 identify latency 上升到 ~5-7s（CPU）。如果之後 production Pi rack 看到 FP rate 飆高，可以拆回兩條獨立 detection 路徑或加 env toggle。
 
 ## Dataset
 

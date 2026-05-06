@@ -119,6 +119,9 @@ class UmbrellaPipeline:
     def _detect_with_retry(self, image: Image.Image) -> list[Detection]:
         return self.detector.detect_for_register(image)
 
+    def _detect_for_scan(self, image: Image.Image) -> list[Detection]:
+        return self.detector.detect_for_scan(image)
+
     def _encode_crop(self, crop: Image.Image) -> list[float]:
         return encode_with_tta(self.embedder, crop)
 
@@ -157,7 +160,7 @@ class UmbrellaPipeline:
         t0 = time.time()
         pil = self._load_image(image)
         umbrellas: list[ScannedUmbrella] = []
-        for detection in self._detect_all(pil):
+        for detection in self._detect_for_scan(pil):
             crop = self._prepare_crop(pil, detection.bbox)
             umbrellas.append(ScannedUmbrella(
                 detection=detection,
