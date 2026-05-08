@@ -205,6 +205,92 @@ python simulate_event.py \
 - HTTPS PUT 用 stdlib `urllib.request`（無第三方 dep），timeout 30 秒
 - `--image-mode auto` / `base64` / `metadata-only` 路徑**完全不變**，這是 additive 功能
 
+## v2 auto-capture（收到 backend MQTT capture 自動拍照 + S3 上傳 + publish）
+
+v1 行為：Pi 在 `--stay-connected` 模式下收到 `guardianrack/control/<node>/capture`
+之後只 print log，要 operator 手動跑 `simulate_event.py --event object_added`。
+
+v2 行為：在 config 裡設 `auto_capture_command` 或 `auto_capture_image`，Pi 收到
+capture command 就會自動完成整套：跑 camera 指令拍照 → 走 s3_presigned 上傳 →
+publish 帶 `s3_reference` 的 `object_added` 事件回去。
+
+### Config 範例
+
+**真 Pi（外接相機）：**
+
+```json
+{
+  "auto_capture_command": "rpicam-still -o /tmp/guardianrack_capture.jpg --timeout 500 --width 1280 --height 720 --nopreview",
+  "auto_capture_output": "/tmp/guardianrack_capture.jpg",
+  "auto_capture_image_mode": "s3_presigned",
+  "auto_capture_timeout_s": 15
+}
+```
+
+**Hackathon dev（沒接相機，用固定樣本圖）：**
+
+```json
+{
+  "auto_capture_image": "sample_images/folded_umbrella.jpg",
+  "auto_capture_image_mode": "s3_presigned"
+}
+```
+
+只要兩個都不設，行為退回 v1（只 log，不拍照），純 additive。
+
+### Demo flow
+
+```
+1. bread phone /checkin -> upload photo -> Register
+   ↓ backend mqtt_publisher.publish_capture
+2. AWS IoT Core -> guardianrack/control/ground_guardian/capture
+   ↓ Pi (running with --stay-connected) receives
+3. handle_capture_message -> spawn worker thread
+   ↓
+4. _resolve_capture_image:
+     - run auto_capture_command (real Pi: rpicam-still),
+       OR read auto_capture_image (hackathon)
+   ↓
+5. request_s3_presigned_upload:
+     - Pi publish upload-request
+     - Lambda mints presigned PUT URL via upload-url topic
+     - Pi HTTPS PUT bytes to S3
+   ↓
+6. Pi publish object_added with image.s3_key + transfer_mode=s3_reference
+   ↓
+7. Lambda forwarder downloads from S3, POSTs multipart to backend
+   ↓
+8. backend vision/identify (YOLO + DINO) -> status=protected
+   ↓
+9. /umbrella/<id> dashboard refresh shows verified ✓
+```
+
+### 跑法
+
+```bash
+python simulate_event.py --config config.aws.json --event heartbeat --stay-connected
+# Pi 連上後會閒置等待 capture command
+# bread 在 phone 上 /checkin → backend mqtt publish → Pi 自動拍照 + publish
+# 看 stdout 應該印：
+#   Received capture command: {...}
+#   auto-capture: source=..., image_mode=s3_presigned
+#   REQUEST upload-url request_id=...
+#   PUT s3://...
+#   auto-capture: published object_added for umbrella ... (s3_key=...)
+```
+
+### 為什麼用 worker thread
+
+`request_s3_presigned_upload` block 在 `threading.Event.wait()` 等 `upload-url`
+回來。但那個回應就是 paho 的 on_message callback——如果在 callback thread 裡
+等自己，會 deadlock。worker thread 讓 callback 繼續處理 inbound message。
+
+### 為什麼 MQTT 不能直接傳大圖
+
+AWS IoT Core 單一 MQTT message limit 是 128 KB。Pi camera 1280×720 JPG 動輒
+200-500 KB，超過直接 disconnect。`auto_capture_image_mode=s3_presigned` 走 S3
+是 production 該用的路徑，沒有大小限制。Inline base64 只是 < 64 KB 縮圖才合用。
+
 ## 本地設定檔
 
 如果你不想每次都手打一長串 CLI 參數，可以建立本地設定檔，再用 `--config` 載入。

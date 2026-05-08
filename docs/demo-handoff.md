@@ -178,6 +178,45 @@ For the demo flow:
 - `object_added` should send an image (auto / s3_presigned)
 - `object_removed`, `umbrella_exit`, `heartbeat` don't need one
 
+### v2 auto-capture (Pi reacts to backend MQTT capture command automatically)
+
+When the phone hits `Register umbrella`, backend MQTT-publishes a `capture`
+command to `guardianrack/control/<node_id>/capture`. With v2 config the Pi
+auto-takes a photo, S3-uploads it, and publishes the resulting `object_added`
+event back — no operator step.
+
+Real Pi config (camera attached):
+
+```json
+{
+  "auto_capture_command": "rpicam-still -o /tmp/guardianrack_capture.jpg --timeout 500 --width 1280 --height 720 --nopreview",
+  "auto_capture_output": "/tmp/guardianrack_capture.jpg",
+  "auto_capture_image_mode": "s3_presigned",
+  "auto_capture_timeout_s": 15
+}
+```
+
+Hackathon dev config (no camera, fixed sample image):
+
+```json
+{
+  "auto_capture_image": "sample_images/folded_umbrella.jpg",
+  "auto_capture_image_mode": "s3_presigned"
+}
+```
+
+Run with `--stay-connected` so the client stays subscribed and ready to react:
+
+```bash
+python pi-client/simulate_event.py --config config.aws.json --event heartbeat --stay-connected
+```
+
+Leave both `auto_capture_command` and `auto_capture_image` blank to keep v1
+"log only" behaviour — purely additive. Implementation note: the capture
+flow runs on a worker thread so the paho on_message callback keeps pumping
+inbound MQTT during the upload (otherwise the client deadlocks waiting on
+its own `upload-url` response).
+
 ### What happens after publish
 
 ```

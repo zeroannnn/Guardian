@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import ssl
+import subprocess
 import threading
 import time
 import urllib.error
@@ -144,7 +145,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Keep the MQTT session open after publishing so the client can receive ack/control messages.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    # Stash raw config dict on args so v2 auto-capture handler can read keys
+    # that don't have a corresponding CLI flag (auto_capture_command, etc.).
+    args._raw_config = config
+    return args
 
 
 def validate_connection_args(args: argparse.Namespace) -> None:
@@ -370,7 +375,31 @@ def handle_restart_message(state: dict[str, Any], payload: dict[str, Any]) -> No
     print("Restart simulation complete. MQTT client remains connected for testing.")
 
 
-def handle_capture_message(state: dict[str, Any], payload: dict[str, Any]) -> None:
+def handle_capture_message(
+    state: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    client: mqtt.Client,
+    topics: dict[str, str],
+) -> None:
+    """Handle a backend-sourced ``capture`` command.
+
+    v1 just logged the message and waited for an operator to invoke
+    `simulate_event.py --event object_added`. v2 (this implementation)
+    acts on the command: produces an image either by running a configured
+    camera command (real Pi: `rpicam-still`) or by reading a pre-canned
+    sample file (hackathon dev), uploads it to S3 via the existing
+    presigned-PUT round-trip, then publishes the resulting event back
+    through the same MQTT pipeline. Backend's `vision/identify` then
+    verifies the Pi's photo against the registered phone embedding.
+
+    Why a worker thread: ``request_s3_presigned_upload`` blocks on
+    ``threading.Event.wait()`` until the matching ``upload-url`` topic
+    response arrives — but that response would arrive on this same paho
+    on_message callback thread that's currently executing this function.
+    Spawning a daemon thread keeps the main MQTT callback pumping while
+    the upload completes; otherwise we deadlock on ourselves.
+    """
     event_type = payload.get("event_type")
     if event_type not in {"object_added", "object_removed", "umbrella_exit", "heartbeat"}:
         print(
@@ -380,22 +409,127 @@ def handle_capture_message(state: dict[str, Any], payload: dict[str, Any]) -> No
         return
 
     state["last_capture_command"] = payload
-    print("Received capture command.")
-    print("First version only validates and records this command; it does not execute capture_and_publish.sh yet.")
-    print("Capture intent summary:")
-    print(
-        json.dumps(
-            {
-                "event_type": event_type,
-                "umbrella_id": payload.get("umbrella_id"),
-                "session_id": payload.get("session_id"),
-                "zone": payload.get("zone"),
-                "image_mode": payload.get("image_mode", state["config"].get("image_mode")),
-            },
-            indent=2,
-            ensure_ascii=False,
+    print("Received capture command:")
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+    config = state["config"]
+    has_command = bool((config.get("auto_capture_command") or "").strip())
+    has_fixed = bool((config.get("auto_capture_image") or "").strip())
+    if not has_command and not has_fixed:
+        print(
+            "auto_capture_command + auto_capture_image both unset; v1 fall-through. "
+            "Set one in your config to enable v2 auto-capture (see pi-client/README.md)."
         )
+        return
+
+    threading.Thread(
+        target=_run_auto_capture,
+        args=(state, payload, client, topics),
+        daemon=True,
+        name=f"auto-capture-{payload.get('umbrella_id') or 'unknown'}",
+    ).start()
+
+
+def _resolve_capture_image(config: dict[str, Any]) -> Path | None:
+    """Produce a JPEG file path for auto-capture.
+
+    Tries the configured shell command first (intended for ``rpicam-still``
+    on real Pi hardware), falls back to a fixed file path (for hackathon
+    dev with no camera attached).
+    """
+    cmd = (config.get("auto_capture_command") or "").strip()
+    fixed_path = (config.get("auto_capture_image") or "").strip()
+    output_path = Path(
+        (config.get("auto_capture_output") or "").strip()
+        or "/tmp/guardianrack_capture.jpg"
     )
+    timeout_s = int(config.get("auto_capture_timeout_s") or 15)
+
+    if cmd:
+        print(f"auto-capture: running `{cmd}` (timeout {timeout_s}s)")
+        try:
+            subprocess.run(cmd, shell=True, check=True, timeout=timeout_s)
+        except subprocess.CalledProcessError as exc:
+            print(f"auto-capture: command failed rc={exc.returncode}")
+            return None
+        except subprocess.TimeoutExpired:
+            print(f"auto-capture: command timed out after {timeout_s}s")
+            return None
+        if not output_path.exists():
+            print(
+                f"auto-capture: command finished but did not produce {output_path}. "
+                "Set auto_capture_output in config to match the command's -o path."
+            )
+            return None
+        return output_path
+
+    if fixed_path:
+        p = Path(fixed_path)
+        if not p.exists():
+            print(f"auto-capture: auto_capture_image={p} not found")
+            return None
+        return p
+
+    return None
+
+
+def _run_auto_capture(
+    state: dict[str, Any],
+    payload: dict[str, Any],
+    client: mqtt.Client,
+    topics: dict[str, str],
+) -> None:
+    """Worker thread body: capture image -> upload to S3 -> publish event."""
+    config = state["config"]
+    event_type = payload.get("event_type") or "object_added"
+    image_mode = (config.get("auto_capture_image_mode") or "s3_presigned").strip()
+    qos = int(config.get("default_qos", 1))
+
+    image_path = _resolve_capture_image(config)
+    if image_path is None:
+        print("auto-capture: no image resolved; skipping publish")
+        return
+
+    print(f"auto-capture: source={image_path}, image_mode={image_mode}")
+
+    try:
+        if image_mode == "s3_presigned":
+            image = request_s3_presigned_upload(client, topics, state, image_path, qos)
+        else:
+            image = encode_image_inline(image_path, image_mode)
+    except SystemExit as exc:
+        # request_s3_presigned_upload raises SystemExit on transport failures;
+        # don't tear down the whole client just because one capture failed.
+        print(f"auto-capture: upload failed: {exc}")
+        return
+    except Exception as exc:
+        print(f"auto-capture: unexpected error during upload: {exc}")
+        return
+
+    event_payload: dict[str, Any] = {
+        "event_id": str(uuid.uuid4()),
+        "node_id": config.get("node_id", "ground_guardian"),
+        "event_type": event_type,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "image": image,
+    }
+    for k in ("umbrella_id", "session_id"):
+        if payload.get(k):
+            event_payload[k] = payload[k]
+    if config.get("zone"):
+        event_payload.setdefault("zone", config["zone"])
+
+    info = client.publish(topics["event"], json.dumps(event_payload), qos=qos)
+    info.wait_for_publish()
+    if info.is_published():
+        s3_key = image.get("s3_key") if isinstance(image, dict) else None
+        print(
+            f"auto-capture: published {event_type} for umbrella "
+            f"{payload.get('umbrella_id') or '?'} "
+            f"(s3_key={s3_key or '-'})"
+        )
+    else:
+        print(f"auto-capture: publish failed (rc={info.rc})")
 
 
 def handle_upload_url_message(state: dict[str, Any], payload: dict[str, Any]) -> None:
@@ -417,6 +551,7 @@ def create_client(args: argparse.Namespace) -> tuple[mqtt.Client, dict[str, Any]
     client = mqtt.Client(client_id=args.client_id, protocol=mqtt.MQTTv311)
     client.reconnect_delay_set(min_delay=1, max_delay=32)
     topics = build_topics(args)
+    raw_config = getattr(args, "_raw_config", {}) or {}
     state: dict[str, Any] = {
         "config": {
             "node_id": args.node,
@@ -432,6 +567,12 @@ def create_client(args: argparse.Namespace) -> tuple[mqtt.Client, dict[str, Any]
             "cert_path": args.cert,
             "key_path": args.key,
             "ca_path": args.ca,
+            # v2 auto-capture (config-file only, no CLI flag)
+            "auto_capture_command": raw_config.get("auto_capture_command") or "",
+            "auto_capture_image": raw_config.get("auto_capture_image") or "",
+            "auto_capture_image_mode": raw_config.get("auto_capture_image_mode") or "s3_presigned",
+            "auto_capture_output": raw_config.get("auto_capture_output") or "",
+            "auto_capture_timeout_s": raw_config.get("auto_capture_timeout_s") or 15,
         },
         "last_capture_command": None,
         "restart_count": 0,
@@ -481,7 +622,7 @@ def create_client(args: argparse.Namespace) -> tuple[mqtt.Client, dict[str, Any]
             if message.topic == topics["config"]:
                 handle_config_message(state, parsed)
             elif message.topic == topics["capture"]:
-                handle_capture_message(state, parsed)
+                handle_capture_message(state, parsed, client=client, topics=topics)
             elif message.topic == topics["restart"]:
                 handle_restart_message(state, parsed)
             elif message.topic == topics["upload_url"]:
