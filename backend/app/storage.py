@@ -65,6 +65,15 @@ class StorageBackend:
         """
         return None
 
+    def presign_get(self, public_url: str | None, expires_in: int = 900) -> str | None:
+        """Convert a stored public URL into a browser-loadable URL.
+
+        Default: passthrough (LocalStorage URLs are served by FastAPI's
+        StaticFiles mount, no signing needed). S3Storage overrides this to
+        mint a presigned GET URL since the bucket has BlockPublic* set.
+        """
+        return public_url
+
 
 class LocalStorage(StorageBackend):
     def __init__(self) -> None:
@@ -125,6 +134,41 @@ class S3Storage(StorageBackend):
     def get_local_path(self, public_url: str) -> Path | None:
         # S3 objects aren't local — caller downloads bytes via vision_adapter.
         return None
+
+    def presign_get(self, public_url: str | None, expires_in: int = 900) -> str | None:
+        """Mint a presigned GET URL so browsers can load private S3 objects.
+
+        Bucket has BlockPublic* set so the unsigned virtual-hosted URL stored
+        in the DB returns 403 to the browser. Each response from the backend
+        rewrites image URLs into 15-min presigned GETs.
+        """
+        if not public_url:
+            return public_url
+        # Convert stored URL back to (bucket, key). Two formats land in the DB:
+        #   1. https://<bucket>.s3.<region>.amazonaws.com/<key>
+        #   2. https://<cloudfront-domain>/<key>
+        from urllib.parse import urlparse
+
+        parsed = urlparse(public_url)
+        if not parsed.netloc:
+            return public_url
+        cf_domain = settings.cloudfront_domain or ""
+        is_ours = (
+            f"{self.bucket}.s3" in parsed.netloc
+            or (cf_domain and parsed.netloc == cf_domain)
+        )
+        if not is_ours or not parsed.path:
+            return public_url
+        key = parsed.path.lstrip("/")
+        try:
+            return self._sync_s3.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": key},
+                ExpiresIn=expires_in,
+            )
+        except Exception as exc:
+            logger.warning("presign_get failed for %s: %s", public_url, exc)
+            return public_url
 
     def presign_put(
         self,

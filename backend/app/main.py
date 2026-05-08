@@ -107,7 +107,9 @@ def event_to_dict(event: models.PiEvent) -> dict:
         "session_id": event.session_id,
         "zone": event.zone,
         "timestamp": event.timestamp,
-        "image_url": event.image_url,
+        # Browser needs a presigned GET URL for S3 since the bucket is
+        # BlockPublic*. presign_get is a passthrough for LocalStorage.
+        "image_url": storage.presign_get(event.image_url),
         "metadata": event.metadata_json,
     }
 
@@ -120,8 +122,8 @@ def umbrella_to_dict(umbrella: models.Umbrella, recent_events: list[models.PiEve
         "protection_mode": umbrella.protection_mode,
         "evidence_sources": umbrella.evidence_sources or [],
         "zone": umbrella.zone,
-        "owner_photo_url": umbrella.owner_photo_url,
-        "scene_crop_url": umbrella.scene_crop_url,
+        "owner_photo_url": storage.presign_get(umbrella.owner_photo_url),
+        "scene_crop_url": storage.presign_get(umbrella.scene_crop_url),
         "checkin_time": umbrella.checkin_time,
         "removed_time": umbrella.removed_time,
         "last_seen_time": umbrella.last_seen_time,
@@ -150,7 +152,7 @@ def session_to_dict(session: models.SessionModel, umbrella: models.Umbrella | No
         "status": session.status,
         "user_name": session.user_name,
         "email": session.email,
-        "phone_photo_url": session.phone_photo_url,
+        "phone_photo_url": storage.presign_get(session.phone_photo_url),
         "linked_umbrella_id": session.linked_umbrella_id,
         "checkin_url": "/checkin",
         "status_url": f"/umbrella/{umbrella.id}" if umbrella else None,
@@ -249,7 +251,7 @@ async def upload_session_photo(
     db.refresh(session)
     return {
         "session_id": session.id,
-        "phone_photo_url": session.phone_photo_url,
+        "phone_photo_url": storage.presign_get(session.phone_photo_url),
         "status": session.status,
     }
 
@@ -310,7 +312,7 @@ def patch_session_photo(
     db.refresh(session)
     return {
         "session_id": session.id,
-        "phone_photo_url": session.phone_photo_url,
+        "phone_photo_url": storage.presign_get(session.phone_photo_url),
         "status": session.status,
     }
 
