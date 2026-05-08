@@ -16,6 +16,8 @@ from app.config import get_settings
 from app.database import Base, engine, get_db
 from app.mqtt_publisher import publish_capture
 from app.notifications import notify_umbrella_removed
+from app.s3_scene_ingest import process_new_s3_frames, process_s3_object
+from app.scene_pipeline import reset_scene_state
 from app.storage import storage
 from app.vision_adapter import (
     VisionNoDetection,
@@ -595,6 +597,48 @@ async def post_pi_event(
         "affected_umbrella": umbrella_to_dict(umbrella) if umbrella else None,
         "message": message,
     }
+
+
+# ---------------------------------------------------------------------------
+# Scene-frame ingest (Pi PUTs frame to S3 -> backend runs vision + tracking)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/scene/process-s3")
+def process_scene_s3(request: schemas.SceneS3ProcessRequest, db: Session = Depends(get_db)) -> dict:
+    """Push path: Lambda forwards an S3 ObjectCreated event here.
+
+    Idempotent — duplicate (bucket, key) deliveries are short-circuited
+    by the SceneFrameIngest table.
+    """
+    timestamp = parse_timestamp(request.timestamp) if request.timestamp else None
+    return process_s3_object(
+        db,
+        bucket=request.bucket,
+        key=request.key,
+        camera_id=request.camera_id,
+        zone=request.zone,
+        last_modified=timestamp,
+    )
+
+
+@app.post("/api/scene/poll-s3")
+def poll_scene_s3(request: schemas.SceneS3PollRequest, db: Session = Depends(get_db)) -> dict:
+    """Pull path: drain a prefix on demand. Used by the poller script and by
+    the dashboard for manual demo triggers.
+    """
+    return process_new_s3_frames(
+        db,
+        bucket=request.bucket,
+        prefix=request.prefix,
+        max_keys=request.max_keys,
+    )
+
+
+@app.post("/api/scene/{camera_id}/reset")
+def reset_scene(camera_id: str, db: Session = Depends(get_db)) -> dict:
+    """Wipe per-camera tracker state. Useful between demo runs."""
+    return reset_scene_state(db, camera_id)
 
 
 # ---------------------------------------------------------------------------

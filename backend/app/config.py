@@ -38,6 +38,12 @@ class Settings:
     sns_alert_topic_arn: str
     iot_topic_prefix: str
 
+    # Scene-frame pipeline (Pi PUTs frames to S3 -> backend ingests)
+    scene_frame_bucket: str
+    scene_frame_prefix: str
+    scene_iou_threshold: float
+    scene_grace_frames: int
+
     def __init__(self) -> None:
         app_dir = Path(__file__).resolve().parent
         self.database_url = os.getenv(
@@ -58,6 +64,14 @@ class Settings:
         self.ses_sender_email = os.getenv("SES_SENDER_EMAIL", "")
         self.sns_alert_topic_arn = os.getenv("SNS_ALERT_TOPIC_ARN", "")
         self.iot_topic_prefix = os.getenv("IOT_TOPIC_PREFIX", "guardianrack").rstrip("/")
+
+        # Default scene-frame bucket to the same bucket we already use; Pi PUTs
+        # under the scene_frame_prefix. Overridable via env when teams want a
+        # dedicated bucket.
+        self.scene_frame_bucket = os.getenv("SCENE_FRAME_BUCKET", "").strip() or self.s3_bucket_name
+        self.scene_frame_prefix = os.getenv("SCENE_FRAME_PREFIX", "scene_frames").strip("/")
+        self.scene_iou_threshold = float(os.getenv("SCENE_IOU_THRESHOLD", "0.30"))
+        self.scene_grace_frames = int(os.getenv("SCENE_GRACE_FRAMES", "2"))
 
 
 @lru_cache
