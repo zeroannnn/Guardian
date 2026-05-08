@@ -175,7 +175,24 @@ def ensure_bucket(env: dict[str, str]) -> None:
             }]
         },
     )
-    log.info("S3 bucket %s configured (block-public-access, SSE-S3, 7d lifecycle)", bucket)
+    # CORS so the SPA can PUT phone photos directly to the presigned URL.
+    # Browsers preflight cross-origin PUT and S3 needs CORSRules to pass it.
+    # Curl/python don't preflight, so the bug is invisible until you load the
+    # frontend in a real browser.
+    s3.put_bucket_cors(
+        Bucket=bucket,
+        CORSConfiguration={
+            "CORSRules": [{
+                "ID": "guardianrack-presigned-put",
+                "AllowedOrigins": ["*"],
+                "AllowedMethods": ["PUT", "GET", "HEAD"],
+                "AllowedHeaders": ["*"],
+                "ExposeHeaders": ["ETag"],
+                "MaxAgeSeconds": 3000,
+            }]
+        },
+    )
+    log.info("S3 bucket %s configured (block-public-access, SSE-S3, 7d lifecycle, CORS)", bucket)
 
 
 # ---------------------------------------------------------------------------

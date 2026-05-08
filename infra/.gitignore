@@ -1,2 +1,3 @@
 .recover_single_vm.sh
 .nginx.conf
+.s3_cors.json
