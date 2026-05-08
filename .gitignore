@@ -49,3 +49,19 @@ pi-client/config*.json
 ## pi sample captures
 pi-client/sample_images/capture_*.jpg
 pi-client/capture_and_sync.env
+
+## infra secrets
+infra/.env
+infra/lambda/build/
+infra/lambda/*.zip
+
+## dev SQLite db
+guardian_dev.db
+*.sqlite
+*.sqlite3
+
+## ad-hoc credential paste files
+ssourl.txt
+*.sso.txt
+*.aws-creds.*
+yolo11s.pt

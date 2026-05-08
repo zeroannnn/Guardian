@@ -6,7 +6,10 @@ import json
 import mimetypes
 import os
 import ssl
+import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +19,8 @@ import paho.mqtt.client as mqtt
 
 
 MAX_IMAGE_BYTES = 64 * 1024
+S3_PRESIGN_TIMEOUT_S = 10
+S3_PUT_TIMEOUT_S = 30
 
 
 def load_config_file(config_path: str | None) -> dict[str, Any]:
@@ -91,9 +96,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--image", help="Path to image file to upload")
     parser.add_argument(
         "--image-mode",
-        choices=["auto", "base64", "metadata-only"],
+        choices=["auto", "base64", "metadata-only", "s3_presigned"],
         default=config_value(config, "image_mode", "auto"),
-        help="How to include image data. auto inlines small images as base64 and falls back to metadata-only for large files.",
+        help=(
+            "How to include image data. auto inlines small images as base64 and falls back to "
+            "metadata-only for large files. s3_presigned requests a presigned PUT URL via MQTT, "
+            "uploads the bytes to S3, and references the s3_key in the event payload — required "
+            "for production-sized images."
+        ),
     )
     parser.add_argument(
         "--cert",
@@ -164,6 +174,8 @@ def build_topics(args: argparse.Namespace) -> dict[str, str]:
         "config": f"{control_prefix}/{node_id}/config",
         "capture": f"{control_prefix}/{node_id}/capture",
         "restart": f"{control_prefix}/{node_id}/restart",
+        "upload_request": f"{control_prefix}/{node_id}/upload-request",
+        "upload_url": f"{control_prefix}/{node_id}/upload-url",
     }
 
 
@@ -192,7 +204,12 @@ def build_image_metadata(image_path: Path, image_bytes: bytes) -> dict[str, Any]
     }
 
 
-def encode_image(image_path: Path, image_mode: str) -> dict[str, Any]:
+def encode_image_inline(image_path: Path, image_mode: str) -> dict[str, Any]:
+    """Encode small images inline (base64) or as metadata-only.
+
+    For image_mode=s3_presigned use ``request_s3_presigned_upload`` instead;
+    that path requires a connected MQTT client to fetch the presigned URL.
+    """
     image_bytes = image_path.read_bytes()
     image = build_image_metadata(image_path, image_bytes)
 
@@ -204,12 +221,12 @@ def encode_image(image_path: Path, image_mode: str) -> dict[str, Any]:
         if image_mode == "base64":
             raise SystemExit(
                 f"Image is too large for inline base64 MQTT payload ({len(image_bytes)} bytes > {MAX_IMAGE_BYTES} bytes). "
-                "Use --image-mode metadata-only, lower the capture resolution, or switch to S3 pre-signed upload for production."
+                "Use --image-mode metadata-only, lower the capture resolution, or switch to --image-mode s3_presigned."
             )
 
         print(
             f"Image is too large for inline base64 MQTT payload ({len(image_bytes)} bytes > {MAX_IMAGE_BYTES} bytes). "
-            "Falling back to metadata-only because --image-mode=auto."
+            "Falling back to metadata-only because --image-mode=auto. Consider --image-mode s3_presigned for production."
         )
         image["transfer_mode"] = "metadata_only"
         return image
@@ -219,7 +236,94 @@ def encode_image(image_path: Path, image_mode: str) -> dict[str, Any]:
     return image
 
 
-def build_payload(args: argparse.Namespace, image_path: Path | None) -> dict[str, Any]:
+def request_s3_presigned_upload(
+    client: mqtt.Client,
+    topics: dict[str, str],
+    state: dict[str, Any],
+    image_path: Path,
+    qos: int,
+) -> dict[str, Any]:
+    """Round-trip MQTT request/response to mint a presigned PUT URL, then HTTPS PUT.
+
+    Flow (matching the Lambda forwarder in infra/lambda/handler.py):
+      1. Pi -> ``upload_request`` topic with {request_id, content_type, size_bytes}
+      2. Lambda mints presigned PUT URL, publishes to ``upload_url`` topic
+      3. Pi receives URL via ``on_message`` -> ``handle_upload_url_message``
+      4. Pi PUTs raw bytes to S3
+      5. Pi returns image metadata referencing the s3_key
+
+    The MQTT client must already be connected and subscribed (handled in
+    ``on_connect``). Synchronisation uses ``threading.Event`` keyed on
+    ``request_id`` so multiple in-flight requests stay isolated.
+    """
+    image_bytes = image_path.read_bytes()
+    image = build_image_metadata(image_path, image_bytes)
+    request_id = str(uuid.uuid4())
+
+    pending = state.setdefault("pending_uploads", {})
+    event = threading.Event()
+    pending[request_id] = {"event": event, "response": None}
+
+    request_payload = {
+        "request_id": request_id,
+        "content_type": image["content_type"],
+        "size_bytes": image["size_bytes"],
+        "filename": image["filename"],
+    }
+    info = client.publish(
+        topics["upload_request"], json.dumps(request_payload), qos=qos,
+    )
+    if info.rc != mqtt.MQTT_ERR_SUCCESS:
+        pending.pop(request_id, None)
+        raise SystemExit(f"Failed to publish upload-request: rc={info.rc}")
+    info.wait_for_publish()
+
+    print(f"REQUEST upload-url request_id={request_id} size={image['size_bytes']}B")
+
+    if not event.wait(timeout=S3_PRESIGN_TIMEOUT_S):
+        pending.pop(request_id, None)
+        raise SystemExit(
+            f"Timed out after {S3_PRESIGN_TIMEOUT_S}s waiting for upload-url. "
+            "Check Lambda CloudWatch logs and that IoT Rule guardianrack_upload_request is enabled."
+        )
+    response = pending.pop(request_id)["response"] or {}
+    url = response.get("url")
+    s3_key = response.get("s3_key")
+    if not url or not s3_key:
+        raise SystemExit(f"Malformed upload-url response: {response}")
+
+    s3_put(url, image_bytes, image["content_type"])
+    print(f"PUT s3://{s3_key} ({image['size_bytes']}B)")
+
+    image["transfer_mode"] = "s3_reference"
+    image["s3_key"] = s3_key
+    return image
+
+
+def s3_put(url: str, body: bytes, content_type: str) -> None:
+    """HTTPS PUT raw bytes to a presigned URL. Uses stdlib only."""
+    request = urllib.request.Request(
+        url, data=body, method="PUT", headers={"Content-Type": content_type},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=S3_PUT_TIMEOUT_S) as resp:
+            if resp.status not in (200, 204):
+                raise SystemExit(f"S3 PUT failed with status {resp.status}: {resp.read()[:200]!r}")
+    except urllib.error.HTTPError as exc:
+        body_preview = exc.read()[:300] if exc.fp else b""
+        raise SystemExit(f"S3 PUT failed with HTTP {exc.code}: {body_preview!r}") from exc
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"S3 PUT network error: {exc.reason}") from exc
+
+
+def build_payload(
+    args: argparse.Namespace,
+    image_path: Path | None,
+    *,
+    client: mqtt.Client | None = None,
+    topics: dict[str, str] | None = None,
+    state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "event_id": str(uuid.uuid4()),
         "node_id": args.node,
@@ -241,7 +345,12 @@ def build_payload(args: argparse.Namespace, image_path: Path | None) -> dict[str
         payload["metadata"] = metadata
 
     if image_path:
-        payload["image"] = encode_image(image_path, args.image_mode)
+        if args.image_mode == "s3_presigned":
+            if not (client and topics and state):
+                raise SystemExit("--image-mode s3_presigned requires a connected MQTT client (internal error).")
+            payload["image"] = request_s3_presigned_upload(client, topics, state, image_path, args.qos)
+        else:
+            payload["image"] = encode_image_inline(image_path, args.image_mode)
 
     return payload
 
@@ -289,7 +398,22 @@ def handle_capture_message(state: dict[str, Any], payload: dict[str, Any]) -> No
     )
 
 
-def create_client(args: argparse.Namespace) -> mqtt.Client:
+def handle_upload_url_message(state: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Wake up the request_s3_presigned_upload caller waiting on this request_id."""
+    request_id = payload.get("request_id")
+    if not request_id:
+        print("Received upload-url without request_id; ignoring.")
+        return
+    pending = state.setdefault("pending_uploads", {})
+    entry = pending.get(request_id)
+    if not entry:
+        print(f"Received upload-url for unknown request_id={request_id}; ignoring.")
+        return
+    entry["response"] = payload
+    entry["event"].set()
+
+
+def create_client(args: argparse.Namespace) -> tuple[mqtt.Client, dict[str, Any]]:
     client = mqtt.Client(client_id=args.client_id, protocol=mqtt.MQTTv311)
     client.reconnect_delay_set(min_delay=1, max_delay=32)
     topics = build_topics(args)
@@ -311,12 +435,19 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
         },
         "last_capture_command": None,
         "restart_count": 0,
+        "pending_uploads": {},
+        "subscribed": threading.Event(),
     }
+
+    subscribe_topics = (
+        topics["ack"], topics["config"], topics["capture"],
+        topics["restart"], topics["upload_url"],
+    )
 
     def on_connect(client: mqtt.Client, userdata: object, flags: dict[str, Any], rc: int) -> None:
         if rc == 0:
             print(f"Connected to MQTT broker: {args.broker}:{args.port}")
-            for topic in (topics["ack"], topics["config"], topics["capture"], topics["restart"]):
+            for topic in subscribe_topics:
                 client.subscribe(topic, qos=1)
         else:
             raise SystemExit(f"MQTT connection failed with code {rc}")
@@ -333,6 +464,8 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
         properties: object | None = None,
     ) -> None:
         print(f"Subscribed successfully: mid={mid}, granted_qos={list(granted_qos)}")
+        # mark ready after first SUBACK (good enough — broker confirms session is live)
+        state["subscribed"].set()
 
     def on_message(client: mqtt.Client, userdata: object, message: mqtt.MQTTMessage) -> None:
         payload_text = message.payload.decode("utf-8", errors="replace")
@@ -343,12 +476,16 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
             print(payload_text)
         else:
             print(json.dumps(parsed, indent=2, ensure_ascii=False))
-            if message.topic == topics["config"] and isinstance(parsed, dict):
+            if not isinstance(parsed, dict):
+                return
+            if message.topic == topics["config"]:
                 handle_config_message(state, parsed)
-            elif message.topic == topics["capture"] and isinstance(parsed, dict):
+            elif message.topic == topics["capture"]:
                 handle_capture_message(state, parsed)
-            elif message.topic == topics["restart"] and isinstance(parsed, dict):
+            elif message.topic == topics["restart"]:
                 handle_restart_message(state, parsed)
+            elif message.topic == topics["upload_url"]:
+                handle_upload_url_message(state, parsed)
 
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
@@ -365,7 +502,7 @@ def create_client(args: argparse.Namespace) -> mqtt.Client:
         )
         client.tls_insecure_set(False)
 
-    return client
+    return client, state
 
 
 def main() -> None:
@@ -378,12 +515,18 @@ def main() -> None:
         if not image_path.exists():
             raise SystemExit(f"Image not found: {image_path}")
 
-    payload = build_payload(args, image_path)
-    client = create_client(args)
+    client, state = create_client(args)
 
     try:
         client.connect(args.broker, args.port, keepalive=args.keepalive)
         client.loop_start()
+
+        # s3_presigned needs SUBACK on upload-url before publishing the request.
+        if image_path and args.image_mode == "s3_presigned":
+            if not state["subscribed"].wait(timeout=10):
+                raise SystemExit("Timed out waiting for MQTT subscriptions to settle.")
+
+        payload = build_payload(args, image_path, client=client, topics=topics, state=state)
 
         info = client.publish(topics["event"], json.dumps(payload), qos=args.qos)
         if info.rc != mqtt.MQTT_ERR_SUCCESS:

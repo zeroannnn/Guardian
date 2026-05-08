@@ -8,7 +8,8 @@ type Props = {
 };
 
 export default function UmbrellaCard({ umbrella }: Props) {
-  const modeTone = umbrella.protection_mode === 'enhanced' ? 'enhanced' : 'basic';
+  const isVerified = umbrella.status === 'protected';
+  const isAlarmed = umbrella.status === 'removed' || umbrella.status === 'reported_missing';
   return (
     <article className="card umbrella-card">
       <div className="row-between">
@@ -17,10 +18,10 @@ export default function UmbrellaCard({ umbrella }: Props) {
           <p className="muted">Zone {umbrella.zone ?? 'pending'} · checked in {new Date(umbrella.checkin_time).toLocaleString()}</p>
         </div>
         <div className="badge-stack">
-          <StatusBadge status={umbrella.status} tone={umbrella.status === 'removed' || umbrella.status === 'reported_missing' ? 'danger' : 'neutral'} />
+          <StatusBadge status={umbrella.status} tone={isAlarmed ? 'danger' : 'neutral'} />
           <StatusBadge
-            status={umbrella.protection_mode === 'enhanced' ? 'Enhanced: phone + Pi multi-modal' : 'Basic: Pi camera only'}
-            tone={modeTone}
+            status={isVerified ? 'Verified by CLIP' : 'Enhanced: phone + Pi multi-modal'}
+            tone="enhanced"
           />
         </div>
       </div>
@@ -32,4 +33,3 @@ export default function UmbrellaCard({ umbrella }: Props) {
     </article>
   );
 }
-

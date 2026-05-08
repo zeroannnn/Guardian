@@ -23,7 +23,10 @@ def _as_http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, FileNotFoundError):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, ValueError):
-        return HTTPException(status_code=400, detail=str(exc))
+        # 422 for "no umbrella detected" — distinguishes the user-fixable
+        # condition from a 400 schema error so the backend can translate it
+        # to a friendly retake-photo message.
+        return HTTPException(status_code=422, detail=str(exc))
     return HTTPException(status_code=500, detail=f"Vision inference failed: {exc}")
 
 
@@ -51,7 +54,12 @@ def post_scan(request: ScanRequest) -> ScanResponse:
 @app.post("/vision/identify", response_model=IdentifyResponse)
 def post_identify(request: IdentifyRequest) -> IdentifyResponse:
     try:
-        return identify_image(request.image_path, request.gallery, threshold=request.threshold)
+        return identify_image(
+            request.image_path,
+            request.gallery,
+            threshold=request.threshold,
+            gallery_features=request.gallery_features,
+        )
     except Exception as exc:
         raise _as_http_error(exc) from exc
 

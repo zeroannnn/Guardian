@@ -1,0 +1,2 @@
+# Lambda runtime provides boto3. urllib is stdlib. No extra deps needed.
+# Keeping this file so build.py / deploy.py can stay symmetric.

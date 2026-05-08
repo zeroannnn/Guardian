@@ -6,15 +6,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
+from vision.config import get_config, require_path
 from vision.vision import clip_encode
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print("Usage: python vision/scripts/clip/inference.py <image1> [image2]")
+    image_paths = [require_path(path) for path in (get_config("clip_debug", "images", default=[]) or [])]
+    if not image_paths:
+        print("clip_debug.images is empty")
         return 1
-
-    image_paths = [Path(path) for path in sys.argv[1:]]
     missing = [path for path in image_paths if not path.exists()]
     if missing:
         print(f"Image not found: {missing[0]}")

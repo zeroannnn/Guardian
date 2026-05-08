@@ -4,25 +4,20 @@
 import sys
 from pathlib import Path
 
-from ultralytics import YOLO
-import yaml
-
-
 ROOT = Path(__file__).resolve().parents[3]
-CONFIG = ROOT / "vision/configs.yaml"
+sys.path.insert(0, str(ROOT))
 
+from ultralytics import YOLO
 
-def abs_path(value: str) -> Path:
-    path = Path(value)
-    return path if path.is_absolute() else ROOT / path
+from vision.config import get_config, require_path
 
 
 def main() -> int:
-    config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["yolo"]["inference"]
-    conf = float(sys.argv[1]) if len(sys.argv) > 1 else float(config["conf"])
-    weights = abs_path(config["model"])
-    input_dir = abs_path(config["input"])
-    output_dir = abs_path(config["output"])
+    config = get_config("yolo", "inference", default={}) or {}
+    conf = float(config["conf"])
+    weights = require_path(config["model"])
+    input_dir = require_path(config["input"])
+    output_dir = require_path(config["output"])
     if not weights.exists():
         raise FileNotFoundError(f"Missing weights: {weights}")
 

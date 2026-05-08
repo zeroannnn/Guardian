@@ -1,0 +1,20 @@
+{
+  "sql": "SELECT *, topic(3) as node_id FROM 'guardianrack/pi/+/events'",
+  "awsIotSqlVersion": "2016-03-23",
+  "ruleDisabled": false,
+  "description": "GuardianRack: forward Pi events (object_added/removed/heartbeat) to Lambda for backend POST.",
+  "actions": [
+    {
+      "lambda": {
+        "functionArn": "REPLACE_LAMBDA_ARN"
+      }
+    }
+  ],
+  "errorAction": {
+    "sqs": {
+      "queueUrl": "REPLACE_DLQ_URL",
+      "useBase64": false,
+      "roleArn": "REPLACE_LAB_ROLE_ARN"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+# GuardianRack backend on AWS Lambda (container image).
+#
+# Built from the public AL2023 Lambda Python 3.13 base. Install requirements
+# directly into LAMBDA_TASK_ROOT so Lambda finds them on the runtime path.
+# Mangum bridges Function URL events into ASGI for FastAPI.
+#
+# Build context is `backend/` (cd backend && docker build -f Dockerfile.lambda .).
+FROM public.ecr.aws/lambda/python:3.13
+
+COPY requirements.txt ${LAMBDA_TASK_ROOT}/requirements.txt
+RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements.txt -t ${LAMBDA_TASK_ROOT}
+
+COPY app/ ${LAMBDA_TASK_ROOT}/app/
+
+# UPLOAD_DIR must point at /tmp on Lambda (only writable filesystem).
+ENV UPLOAD_DIR=/tmp/uploads
+
+CMD ["app.lambda_handler.handler"]

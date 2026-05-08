@@ -29,6 +29,8 @@ class SessionModel(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String, default="created", index=True)
+    user_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    email: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     phone_photo_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     linked_umbrella_id: Mapped[str | None] = mapped_column(String, nullable=True)
 
@@ -42,7 +44,7 @@ class Umbrella(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
     session_id: Mapped[str] = mapped_column(ForeignKey("sessions.id"), index=True)
     status: Mapped[str] = mapped_column(String, default="registered", index=True)
-    protection_mode: Mapped[str] = mapped_column(String, default="basic", index=True)
+    protection_mode: Mapped[str] = mapped_column(String, default="enhanced", index=True)
     evidence_sources: Mapped[list[str]] = mapped_column(JsonType, default=list)
     zone: Mapped[str | None] = mapped_column(String, nullable=True)
     owner_photo_url: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -62,6 +64,7 @@ class PiEvent(Base):
     __tablename__ = "pi_events"
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    event_id: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
     node_id: Mapped[str] = mapped_column(String, index=True)
     event_type: Mapped[str] = mapped_column(String, index=True)
     umbrella_id: Mapped[str | None] = mapped_column(ForeignKey("umbrellas.id"), nullable=True, index=True)

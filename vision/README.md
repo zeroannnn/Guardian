@@ -6,22 +6,34 @@
 
 ```text
 vision/
-  pipeline.py                # 核心 ML：YOLO detect -> crop -> CLIP embed -> gallery match
+  pipeline.py                # 核心 orchestration：detect -> crop/mask -> embed -> match
   adapter.py                 # 穩定 Python API：把 pipeline dataclass 轉成 JSON-safe schema
   api_models.py              # Pydantic request/response schema，backend contract 寫在這裡
   service.py                 # FastAPI vision service，讓 backend 用 HTTP 呼叫 heavy ML
   vision.py                  # legacy 輕量 API：histogram、frame diff、CLIP helper
   configs.yaml               # 本機訓練與 inference 設定
+  config.py                  # 集中讀取 configs.yaml
+  detector.py                # YOLO detection / retry / crop
+  matching.py                # TTA / histogram / similarity / fusion
+  pipeline_models.py         # pipeline dataclass
+  tracking.py                # SceneTracker
   requirements.txt           # vision + YOLO training dependencies
   clip/
     encoder.py               # CLIP image encoder，用於 Enhanced Mode matching
+  dino/
+    encoder.py               # DINOv2 image encoder，可作為 CLIP 的 image-to-image 替代 backend
+  masking/
+    masker.py                # optional foreground masking：none / grabcut / sam
   scripts/
+    benchmark.py             # config-driven benchmark
     clip/
       inference.py           # CLIP embedding / similarity 測試
       benchmark.py           # CLIP latency benchmark
       pairwise.py            # img_converted 全部兩兩比較
       compare_crop_clip.py   # 比較 full-image CLIP vs YOLO-crop + CLIP
       e2e_test.py            # 走 adapter 的本機端到端 smoke test
+    masking/
+      inference.py           # 儲存 raw crop / masked crop debug 圖
     yolo/
       train.py               # 本機 YOLO training
       inference.py           # 本機 YOLO inference
@@ -56,7 +68,7 @@ diff = detect_frame_difference("before.jpg", "after.jpg")
 clip_score = clip_similarity("phone.jpg", "pi_crop.jpg")
 ```
 
-`compare_images` 是輕量 histogram baseline；`clip_similarity` 是 Enhanced Mode 的 cross-view matching baseline。CLIP 可以比較手機近照與 Pi crop，但目前還沒有 fine-tune，也還沒有正式 threshold。
+`compare_images` 是輕量 histogram baseline；`clip_similarity` 是 Enhanced Mode 的 cross-view matching baseline。CLIP 可以比較手機近照與 Pi crop。Plan A 已加 TTA + HSV histogram fusion + detection escalation；正式 threshold 是 0.55（來自 `vision/scripts/clip/calibrate_threshold.py` 校準）。仍未 fine-tune；rationale + 數字依據詳見 [`docs/research-umbrella-cv-best-practices.md`](../docs/research-umbrella-cv-best-practices.md)。
 
 ## Vision Pipeline API
 
@@ -71,7 +83,7 @@ vision/adapter.py
   ↓
 vision/pipeline.py
   ↓
-YOLO + CLIP
+YOLO + optional mask + CLIP/DINO
 ```
 
 原則：
@@ -89,13 +101,25 @@ YOLO + CLIP
 from vision.adapter import identify_image, register_image, scan_image
 
 reg = register_image("uploads/phone_photos/user_a.jpg")
+# reg.embedding (512-d, TTA-averaged), reg.hsv_histogram (1024-d)
 gallery = {"umbrella_abc": reg.embedding}
+gallery_features = {
+    "umbrella_abc": {
+        "embedding": reg.embedding,
+        "hsv_histogram": reg.hsv_histogram,
+    },
+}
 
 scan = scan_image("uploads/pi_events/frame.jpg")
-identified = identify_image("uploads/pi_events/frame.jpg", gallery, threshold=0.75)
+identified = identify_image(
+    "uploads/pi_events/frame.jpg", gallery,
+    threshold=0.55, gallery_features=gallery_features,
+)
 ```
 
-`register_image(...)` 回傳使用者手機照片的 umbrella embedding，backend 應存進 DB。`identify_image(...)` 接收 Pi scene image 和 DB gallery，回傳每個 detected umbrella 的 best match。
+`register_image(...)` 回傳手機照片的 umbrella embedding **和** 1024-d HSV histogram，backend 應一起存進 DB。預設 strict 模式；YOLO 完全沒抓到傘時會回 HTTP 422 + `"No umbrella detected..."` detail，backend 應翻成 400 讓使用者重拍。
+
+`identify_image(...)` 接收 Pi scene image 和 DB gallery。`gallery_features` 是 optional：當 CLIP cosine 落在 ambiguity band `[0.45, 0.70]` 時，會用 fused score `0.7×CLIP + 0.3×HSV` 做 tie-break；不傳則退回純 CLIP cosine。Plan A constants + ambiguity band 來源見 [`docs/research-umbrella-cv-best-practices.md`](../docs/research-umbrella-cv-best-practices.md)。
 
 ### FastAPI Service
 
@@ -127,7 +151,7 @@ curl -X POST http://localhost:8001/vision/scan \
   -d '{"image_path":"vision/img_converted/IMG_7591.jpg"}'
 ```
 
-掃描並比對 backend gallery：
+掃描並比對 backend gallery（純 CLIP cosine 路徑）：
 
 ```bash
 curl -X POST http://localhost:8001/vision/identify \
@@ -135,11 +159,29 @@ curl -X POST http://localhost:8001/vision/identify \
   -d '{
     "image_path":"vision/img_converted/IMG_7591.jpg",
     "gallery":{"umbrella_abc":[0.01, -0.02]},
-    "threshold":0.75
+    "threshold":0.55
   }'
 ```
 
-實際 backend 串接時，`gallery` 應該來自 DB 裡每把 registered umbrella 的 embedding，不是手寫範例。
+帶 HSV histogram 觸發 fused match（Plan A，建議路徑）：
+
+```bash
+curl -X POST http://localhost:8001/vision/identify \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "image_path":"vision/img_converted/IMG_7591.jpg",
+    "gallery":{"umbrella_abc":[0.01, -0.02]},
+    "gallery_features":{
+      "umbrella_abc":{
+        "embedding":[0.01, -0.02],
+        "hsv_histogram":[0.001, 0.002]
+      }
+    },
+    "threshold":0.55
+  }'
+```
+
+實際 backend 串接時，`gallery` 與 `gallery_features` 都來自 DB 裡每把 registered umbrella 的 `features.{phone_embedding, phone_hsv_histogram}`，不是手寫範例。
 
 ### Backend Integration Point
 
@@ -164,6 +206,11 @@ Pi uploads scene image or event image
 ```
 
 目前 service 只吃本機 `image_path`。如果之後圖片放 S3，建議 backend 先把 S3 object 下載或掛載成 vision service 可讀的 local path，再呼叫 service；不要讓 Pi 直接呼叫 ML。
+
+Detection policy：
+
+- `register(...)` 跟 `scan(...)` / `identify(...)` 都啟用同一套 3-stage retry：default → `imgsz=1280+augment` → `half-conf+1280+augment`。register/scan 對稱很重要，否則同張手機 close-up 註冊得了但 Pi 端掃描不到（IMG_2808/2809 級別的 folded-black-umbrella 需要 stage 3 才偵測得到 conf~0.19 的 bbox）。
+- 為什麼接受 production scene 的 FP 風險：用 DINO backend（default）inter-class cosine 壓到 ~0，hallucinated bbox 的 embedding 對 registered umbrella 通常 <<0.6 threshold，不會誤判。代價是 cluttered scene 的 identify latency 上升到 ~5-7s（CPU）。如果之後 production Pi rack 看到 FP rate 飆高，可以拆回兩條獨立 detection 路徑或加 env toggle。
 
 ## Dataset
 
@@ -398,10 +445,11 @@ v8n 數字取自 epoch 90 final；v11s 數字取自 best epoch（Ultralytics 自
 ## 下一步
 
 - 補真實 GuardianRack 場景資料：圖書館入口、地上折疊傘、不同光線、遮擋、多人經過。
-- 用實際 phone photo / Pi crop 測 CLIP similarity threshold，支援 enhanced multi-modal protection。
-- 讓 backend branch 的 `backend/app/vision_adapter.py` 改成呼叫 `vision/service.py` 或 `vision.adapter`，取代目前的 mock hash feature。
-- 建立 vision inference service，讓 backend 可以呼叫 YOLO detection + embedding matching。
+- 已加 [`vision/scripts/clip/calibrate_threshold.py`](scripts/clip/calibrate_threshold.py) 從 CSV pair 校 threshold；持續補真實 deployment data 校第二輪。
+- ✅ 已完成：`backend/app/vision_adapter.py` 透過 httpx 呼叫 `vision/service.py`，並支援 `gallery_features` 帶 HSV histogram。
+- ✅ 已完成：`vision/service.py` FastAPI vision service。
 - 評估 ONNX Runtime export 以降低 CPU inference 延遲。
+- v1.6 候選：DINOv2 ViT-B/14 swap（+8–10 absolute Top-1 預期）、Grounding DINO 文字 prompt fallback 偵測、SAM2 foreground mask。詳見 [`docs/research-umbrella-cv-best-practices.md`](../docs/research-umbrella-cv-best-practices.md) §5 Plan B。
 
 ## 原則
 
@@ -411,3 +459,108 @@ v8n 數字取自 epoch 90 final；v11s 數字取自 best epoch（Ultralytics 自
 - `README.md` 是 `vision/` 唯一 Markdown 文件。
 - 不 commit 大型 dataset images、cache、raw runs、model weights。
 - 不讓 backend 啟動依賴 Ultralytics、Torch、OpenCV 這類 heavy packages。
+
+### DINO / SAM Extension
+
+v1.6 的 CV 強化不改 Backend API，而是在 `pipeline.py` 內部切換 encoder / masker：
+
+```text
+YOLO detect
+  -> crop with padding
+  -> optional foreground mask: none | grabcut | sam
+  -> embedding backend: clip | dino
+  -> HSV histogram
+  -> fused gallery matching
+```
+
+設計原則：
+
+- `vision/dino/encoder.py` 的 public interface 對齊 `ClipEncoder`：`encode(...)`、`encode_batch(...)`、`similarity(...)`。
+- `vision/masking/masker.py` 提供 `ForegroundMasker`，目前支援 `none`、`grabcut`、`sam` 三種 backend。
+- Backend 仍只看 `embedding`、`hsv_histogram`、`model_version`，不需要知道內部是 CLIP 還是 DINO。
+- CLIP embedding 和 DINO embedding 不能混在同一個 gallery 裡。切換到 DINO 後，舊 registration embedding 要重新產生，或 backend 必須用 `model_version` 過濾 gallery。
+
+在 `vision/configs.yaml` 可加入或調整：
+
+```yaml
+embedding:
+  backend: clip   # clip | dino
+
+dino:
+  inference:
+    model: facebook/dinov2-base
+    weights: null
+    local_files_only: true
+
+masking:
+  backend: none   # none | grabcut | sam
+  sam_checkpoint: null
+  sam_model_type: vit_b
+  background: white
+```
+
+建議落地順序：先切 `embedding.backend=dino` 重新跑 `e2e_test.py` 和 `calibrate_threshold.py`；確認分數分布後，再嘗試 `masking.backend=grabcut`。SAM 需要額外 checkpoint 和 `segment-anything`，目前只建議 benchmark/debug 使用，不建議預設打開。
+
+### Model Download / Cache
+
+如果沒有本機 pretrained weights：
+
+- CLIP：`open_clip` 第一次會自動下載 pretrained weights，之後走 torch / Hugging Face cache。
+- DINOv2：`transformers` 第一次會自動下載 `facebook/dinov2-base`，預設放在 Hugging Face cache。
+- YOLO：如果 `configs.yaml` 指到 local `best.pt`，就不會下載；如果改成 `yolo11s.pt`，Ultralytics 會自動下載到本機 cache。
+- SAM：不會自動幫你生 checkpoint。`masking.backend=sam` 需要安裝 `segment-anything` 並在 `configs.yaml` 設定 `sam_checkpoint`。
+
+常見 cache 位置：
+
+```text
+~/.cache/huggingface/
+~/.cache/torch/
+~/.cache/ultralytics/
+```
+
+### Benchmark
+
+`vision/scripts/benchmark.py` 可以比較 CLIP / DINO、none / grabcut / sam masking，以及 register / scan / identify runtime。
+
+預設值集中在 `vision/configs.yaml` 的 `benchmark` 區塊。benchmark 現在是純 config-driven，不再靠 CLI flags 覆寫。
+
+```bash
+python vision/scripts/benchmark.py
+```
+
+常用設定：
+
+```yaml
+benchmark:
+  register_image: vision/img_converted/IMG_7590.jpg
+  scene_image: vision/img_converted/IMG_7591.jpg
+  same_pair: [vision/img_converted/IMG_7590.jpg, vision/img_converted/IMG_7591.jpg]
+  diff_pair: [vision/img_converted/IMG_7587.jpg, vision/img_converted/IMG_7590.jpg]
+  backends: [clip, dino]
+  masks: [none, sam, grabcut]
+```
+
+如果要測 SAM，除了在 `benchmark.masks` 加上 `sam` 以外，也要在 `configs.yaml` 設定：
+
+```yaml
+masking:
+  backend: sam
+  sam_checkpoint: path/to/sam_vit_b.pth
+  sam_model_type: vit_b
+```
+
+目前 SAM 是 experimental。它會在原圖上使用 YOLO bbox prompt，再把 mask crop 回 padded crop；如果 YOLO bbox 本身包含手、牆、椅子或另一把傘，SAM 仍可能把這些內容一起保留。CPU 上 SAM 約秒級延遲，適合 debug，不適合 local MVP 預設路徑。
+
+DINO 預設 `local_files_only: true`，避免離線環境卡在 Hugging Face HEAD request。第一次要下載 `facebook/dinov2-base` 時，把它暫時改成 `false`，下載完成後再改回 `true`；也可以把 `dino.inference.model` 指到 local model directory。
+
+Benchmark 輸出的欄位：
+
+```text
+load      model 載入時間，第一次可能包含下載時間
+register  phone image -> detection/crop/embedding/hsv
+scan      Pi scene -> all detected umbrellas + embeddings
+identify  Pi scene + one-item gallery -> matching result
+same      optional known-same pair similarity
+diff      optional known-different pair similarity
+gap       same - diff，越大越好
+```

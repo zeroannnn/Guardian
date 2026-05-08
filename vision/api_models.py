@@ -22,6 +22,7 @@ class RegisterRequest(BaseModel):
 class RegisterResponse(BaseModel):
     success: bool
     embedding: list[float]
+    hsv_histogram: list[float] | None = None
     detection: DetectionOut
     used_fallback: bool
     latency_ms: float
@@ -34,6 +35,7 @@ class ScannedUmbrellaOut(BaseModel):
     confidence: float
     class_id: int
     embedding: list[float]
+    hsv_histogram: list[float] | None = None
 
 
 class ScanRequest(BaseModel):
@@ -54,7 +56,15 @@ class IdentifyRequest(BaseModel):
         default_factory=dict,
         description="Mapping from backend umbrella_id/session_id to stored CLIP embedding.",
     )
-    threshold: float = 0.75
+    gallery_features: dict[str, dict[str, list[float]]] | None = Field(
+        default=None,
+        description=(
+            "Optional richer gallery carrying per-id {embedding, hsv_histogram}. "
+            "When present, enables HSV-aware fused matching in the CLIP ambiguity band. "
+            "When absent, falls back to plain CLIP cosine via `gallery`."
+        ),
+    )
+    threshold: float | None = None
 
 
 class IdentifiedUmbrellaOut(BaseModel):
@@ -63,8 +73,10 @@ class IdentifiedUmbrellaOut(BaseModel):
     detection_confidence: float
     class_id: int
     embedding: list[float]
+    hsv_histogram: list[float] | None = None
     best_match_id: str | None
     best_match_score: float
+    secondary_score: float = 0.0
     is_match: bool
     all_matches: list[MatchOut]
 

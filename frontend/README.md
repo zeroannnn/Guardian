@@ -53,18 +53,19 @@ VITE_API_BASE=http://localhost:8000 npm run dev
 ## Frontend 同學要做什麼
 
 - 讓 demo flow 更順，減少現場操作成本。
-- 讓 Basic Protection 和 Enhanced Protection 的差異一眼看懂。
-- 強化 demo storytelling：評審要能快速理解「手機照片 optional」和「Pi evidence」的價值。
-- 強化 loading、error、empty state。
+- v1.5 一律 enhanced（phone photo 必填）—  demo 強調「手機照片 + Pi crop multi-modal evidence」，不再對比 Basic mode。
+- 強化 demo storytelling：評審要能快速理解「我們不防偷，我們留 evidence + alert」（Sharing E Umbrella lesson）。
+- Vision service 503、register 400 (vision no-detection) 已支援：`ApiError` 帶 status，400 會自動退回 photo step + 「Pick a different photo」按鈕（程式直接喚起 native picker）。後續可加 toast / clearer copy。
 - 改善手機版 `/checkin` 操作體驗。
-- 讓 dashboard 更容易展示 Basic / Enhanced 模式差異。
+- Dashboard 重點：Verified (CLIP match) count、Reported missing、實時 event timeline。
 - 如果時間夠，可以加簡單 QR code landing 說明頁。
+- v2 規劃：magic-link email recovery（解決清 localStorage / 換裝置 = 失去 owner 身份的問題）。
 
 ## 從目前 codebase 到完整成果的前端 loading
 
 - Owner flow: 手機 check-in、上傳照片、註冊、查看狀態、通報遺失要更順。
 - Dashboard: 要能清楚呈現場域狀態、Pi nodes、事件時間線、missing reports。
-- Storytelling: demo 時要凸顯 Basic vs Enhanced、Ground Guardian vs Exit Guardian。
+- Storytelling: demo 時要凸顯 「forensic evidence + alert」價值主張、Ground Guardian vs Exit Guardian 的角色分工，以及 owner-only 動作的 access control（visitor banner）。
 - UX resilience: API 失敗、圖片缺失、Pi event 尚未到達時，要有清楚提示。
 - Mobile polish: `/checkin` 是手機入口，手機體驗比 desktop 更重要。
 

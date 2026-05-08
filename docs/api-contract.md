@@ -14,7 +14,16 @@ http://localhost:8000
 
 ### POST `/api/sessions`
 
-建立臨時 session。
+建立臨時 session。**自 v1.5 起 `user_name` + `email` 必填**（用於後續 SES 通知）。
+
+Request body:
+
+```json
+{
+  "user_name": "Bread",
+  "email": "bread.takeabread@gmail.com"
+}
+```
 
 Response example:
 
@@ -24,6 +33,8 @@ Response example:
   "created_at": "2026-04-25T11:31:12Z",
   "expires_at": null,
   "status": "created",
+  "user_name": "Bread",
+  "email": "bread.takeabread@gmail.com",
   "phone_photo_url": null,
   "linked_umbrella_id": null,
   "checkin_url": "/checkin",
@@ -56,14 +67,24 @@ Response:
 
 ### POST `/api/sessions/{session_id}/register`
 
-註冊雨傘。手機照片有無都可以。
+註冊雨傘。**v1.5 起需要先上傳手機照片**（沒上傳會回 400）。Backend 會：
+1. 呼叫 `vision/service.py /vision/register` 取得 phone CLIP embedding + 1024-d HSV histogram
+2. 存到 `umbrellas.features.{phone_embedding, phone_hsv_histogram, model_version, used_fallback}`
+3. 透過 MQTT publish capture command 到 `guardianrack/control/{node_id}/capture` 觸發 Pi 拍照
+
+兩種 400 的可能：
+
+- `Phone photo required`：使用者沒先 POST `/photo`。
+- `No umbrella detected in image. Try better lighting...`：vision service 在 strict mode 下回 422（YOLO 三段 escalation 全 miss），backend 翻譯成 400 並把 detail 原文帶回，前端可以提示 retake photo。
+
+如果 vision service 不可用會回 503。
 
 Response:
 
 ```json
 {
   "umbrella_id": "umbrella-id",
-  "protection_mode": "basic",
+  "protection_mode": "enhanced",
   "message": "Now place your umbrella in the monitored area."
 }
 ```
@@ -87,13 +108,23 @@ Important response fields:
 - `checkin_time`
 - `removed_time`
 - `last_seen_time`
-- `features`
-- `metadata`
+- `features` — JSON object containing:
+  - `phone_embedding` — 512-d CLIP ViT-B/32 vector (TTA-averaged over 4 variants)
+  - `phone_hsv_histogram` — 1024-d L1-normalised HSV histogram (16×16×4 bins)
+  - `model_version` — e.g. `"yolo11s+clip-vit-b32"`
+  - `used_fallback` — `false` 在 strict 模式下；`true` 只可能在非 strict caller (e.g. `/vision/compare`)
+- `metadata` — JSON object containing:
+  - `similarity` — top match score (CLIP cosine outside [0.45, 0.70] band, fused 0.7×CLIP + 0.3×HSV inside)
+  - `is_match` — `true` when `similarity >= VISION_MATCH_THRESHOLD`
+  - `secondary_score` — Plan A: HSV histogram cosine of the top match (0.0 when gallery_features not provided)
+  - `vision_num_detected` — how many umbrellas YOLO localised in the Pi scene
 - `recent_events`
 
 ### POST `/api/umbrellas/{umbrella_id}/report-missing`
 
-使用者表示「這不是我拿的」。
+使用者表示「這不是我拿的」。**Owner-only**：必須帶 `X-Session-Id: <session_id>` header；header 不存在或對不上 `umbrella.session_id` 會回 403。
+
+Frontend 從 `localStorage.getItem('grSession_<umbrella_id>')` 拿 session_id（在 `/checkin` register 完寫進去的）。
 
 Response:
 
@@ -110,7 +141,7 @@ Response:
 
 ### POST `/api/umbrellas/{umbrella_id}/close`
 
-使用者確認拿回或結束保護。
+使用者確認拿回或結束保護。**Owner-only**：跟 `report-missing` 同樣要 `X-Session-Id` header；對不上 `umbrella.session_id` → 403。
 
 ## Pi Events
 
@@ -216,14 +247,23 @@ Pi -> AWS IoT Core event topic -> Backend consumer -> Frontend
 
 ### Consumer responsibility
 
-- AWS IoT Core 透過 rule 將事件轉送到 Lambda 或其他 consumer。
+- AWS IoT Core 透過 rule 將事件轉送到 Lambda（`guardianrack-event-forwarder`），Lambda 再 POST 到 backend `/api/pi/events`。
 - Consumer 負責驗證 payload、處理圖片、更新 umbrella 狀態、寫入 `pi_events`。
 - Frontend 只透過 backend HTTP API 讀資料，不直接碰 MQTT。
 
+### Idempotency (v1.5)
+
+- `event_id` 在 `POST /api/pi/events` form 是**必填**（之前 optional）。
+- Backend 對 `pi_events.event_id` 加 unique constraint。重複 `event_id` 回 200 + `idempotent: true` flag，不重建 row。
+- Lambda 失敗 retry 時走得通；同一個 `event_id` 不會產生重複 evidence。
+
+### Deprecated topics
+
+- `nodes/{node_id}/command`（Rose 早期 prototype 用過）**已棄用**。所有 backend → Pi 控制走 `guardianrack/control/{node_id}/{capture,config,restart,upload-url}`。
+
 ### Legacy compatibility
 
-- `POST /api/pi/events` 目前仍存在於 backend codebase，方便 local development 或相容測試。
-- 文件與後續設計以 MQTT contract 為主，不再把這個 HTTP route 當成 Pi 正式整合路徑。
+- `POST /api/pi/events` 仍是 Lambda 轉送的目標 endpoint；同時對 local development / mosquitto fallback 開放。
 
 ## Dashboard
 
@@ -234,11 +274,11 @@ Response fields:
 - `total_umbrellas`
 - `protected_umbrellas`
 - `visible_umbrellas`
+- `verified_umbrellas` （v1.5 新增：CLIP similarity 通過 threshold 的）
 - `removed_umbrellas`
 - `missing_reports`
 - `pi_events_today`
-- `basic_mode_count`
-- `enhanced_mode_count`
+- `enhanced_mode_count` (v1.5: Basic mode 已移除，這個欄位實質等同 `total_umbrellas`)
 
 ### GET `/api/dashboard/events`
 
@@ -248,9 +288,20 @@ Recent Pi events, newest first.
 
 Recent umbrellas, newest first.
 
+## Owner Authorization
+
+`POST /api/umbrellas/:id/close` 與 `/api/umbrellas/:id/report-missing` 是 **owner-only** 動作，必須帶 `X-Session-Id` header，值必須符合 `umbrella.session_id`。任何其他 endpoint（包含 GET）都是 public。
+
+設計取捨：session_id 是 hackathon-grade bearer credential。Frontend `/checkin` register 完把 `session_id` 存到 `localStorage[grSession_<umbrella_id>]`，`/umbrella/:id` 讀出來、條件渲染 owner 動作 + 帶到 API header。
+
+Backend 用 `assert_owner()` helper 集中檢查；frontend 用 visitor banner 提示沒有 owner credential 的訪客。
+
+未來升級路徑（v2）：magic-link email + HMAC token 替換 session-as-bearer，達成 cross-device recovery + 抵禦 LAN sniffer。
+
 ## 不要破壞的 contract
 
 - Frontend 依賴 `umbrella_id`、`protection_mode`、`status`、`evidence_sources`、圖片 URL 欄位。
-- Pi client 依賴 MQTT topic 與 payload field 名稱。
+- Pi client 依賴 MQTT topic 與 payload field 名稱（含 v1.5 加的 `upload-request` / `upload-url` 控制 topics 與 `transfer_mode=s3_reference`）。
 - Dashboard 依賴 summary count 欄位名稱。
-- `image_url`、`owner_photo_url`、`scene_crop_url` 可以是 relative URL，例如 `/uploads/...`。
+- `image_url`、`owner_photo_url`、`scene_crop_url` 可以是 relative URL，例如 `/uploads/...`，也可以是 absolute https://...（S3 / CloudFront）。
+- `X-Session-Id` header 名稱不要改（frontend `localStorage` key + backend `assert_owner` 都吃這個）。
