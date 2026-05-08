@@ -51,7 +51,8 @@ PYTHONPATH=backend uvicorn app.main:app --reload
 - `app/database.py`: 建立 SQLAlchemy engine 和 DB session。
 - `app/config.py`: 從環境變數讀取 `DATABASE_URL`、`UPLOAD_DIR`、`CORS_ORIGINS`。
 - `app/storage.py`: 圖片上傳 storage abstraction，目前是 `LocalStorage`，之後可換 S3。
-- `app/vision_adapter.py`: 後端和 ML/Vision 邏輯的接線層，目前用 mock feature。
+- `app/vision_adapter.py`: 後端和 vision service 的 HTTP 接線層。
+- `app/scene_pipeline.py`: scene frame tracking、added/removed 判斷、DB 狀態更新。
 - `app/static_uploads/`: local dev 圖片上傳資料夾。實際圖片會被 `.gitignore` 忽略。
 
 ## API 介面
@@ -110,7 +111,7 @@ Dashboard:
 - MQTT event payload 欄位名稱要保持穩定：
   `event_id`、`node_id`、`event_type`、`umbrella_id`、`session_id`、`zone`、`timestamp`、`metadata`、`image`。
 - `storage.save_upload(file, prefix) -> public_url` 這個介面要保留，之後換 S3 才不會影響其他程式。
-- `vision_adapter.build_features(...)` 的輸出要能存進 `Umbrella.features` JSON 欄位。
+- `Umbrella.features` 目前會存 registration embedding 與相關 metadata；欄位命名要和 vision service 回傳對齊。
 
 ## 已知限制
 

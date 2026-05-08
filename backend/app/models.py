@@ -74,6 +74,30 @@ class PiEvent(Base):
     umbrella: Mapped[Umbrella | None] = relationship(back_populates="events")
 
 
+class SceneState(Base):
+    __tablename__ = "scene_states"
+
+    camera_id: Mapped[str] = mapped_column(String, primary_key=True)
+    zone: Mapped[str | None] = mapped_column(String, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, index=True)
+    last_image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    state_json: Mapped[dict] = mapped_column("state", JsonType, default=dict)
+
+
+class SceneFrameIngest(Base):
+    __tablename__ = "scene_frame_ingests"
+
+    s3_uri: Mapped[str] = mapped_column(Text, primary_key=True)
+    camera_id: Mapped[str] = mapped_column(String, index=True)
+    zone: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_modified: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    etag: Mapped[str | None] = mapped_column(String, nullable=True)
+    status: Mapped[str] = mapped_column(String, default="processed", index=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_json: Mapped[dict | None] = mapped_column("result", JsonType, nullable=True)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+
+
 class MissingReport(Base):
     __tablename__ = "missing_reports"
 

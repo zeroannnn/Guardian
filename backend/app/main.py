@@ -6,6 +6,7 @@ import logging
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -13,8 +14,10 @@ from sqlalchemy.orm import Session
 from app import models
 from app.config import get_settings
 from app.database import Base, engine, get_db
+from app.scene_pipeline import process_scene_frame, reset_scene_state
+from app.s3_scene_ingest import process_new_s3_frames, process_s3_object
 from app.storage import storage
-from app.vision_adapter import build_features
+from app.vision_adapter import compare_images, register_phone_photo, resolve_local_image_path
 
 
 settings = get_settings()
@@ -84,6 +87,28 @@ def parse_metadata(value: str | None) -> dict | None:
     return parsed
 
 
+class SceneProcessRequest(BaseModel):
+    camera_id: str
+    image_path: str
+    image_url: str | None = None
+    zone: str | None = None
+    timestamp: str | None = None
+
+
+class SceneS3ProcessRequest(BaseModel):
+    bucket: str
+    key: str
+    camera_id: str | None = None
+    zone: str | None = None
+    timestamp: str | None = None
+
+
+class SceneS3PollRequest(BaseModel):
+    bucket: str | None = None
+    prefix: str | None = None
+    max_keys: int = 100
+
+
 def event_to_dict(event: models.PiEvent) -> dict:
     return {
         "id": event.id,
@@ -147,12 +172,18 @@ def sync_pi_evidence(umbrella: models.Umbrella, scene_crop_url: str | None, zone
     umbrella.last_seen_time = timestamp
     umbrella.protection_mode = "enhanced" if umbrella.owner_photo_url else "basic"
     umbrella.evidence_sources = ["phone_photo", "pi_camera"] if umbrella.owner_photo_url else ["pi_camera"]
-    umbrella.features = build_features(umbrella.owner_photo_url, umbrella.scene_crop_url)
+    features = dict(umbrella.features or {})
+    features["last_scene_image_url"] = scene_crop_url
+    umbrella.features = features
 
-    if umbrella.features and "phone_pi_similarity" in umbrella.features:
-        metadata = dict(umbrella.metadata_json or {})
-        metadata["similarity"] = umbrella.features["phone_pi_similarity"]
-        umbrella.metadata_json = metadata
+    if umbrella.owner_photo_url and scene_crop_url:
+        owner_path = resolve_local_image_path(umbrella.owner_photo_url)
+        scene_path = resolve_local_image_path(scene_crop_url)
+        if owner_path and scene_path:
+            similarity = compare_images(owner_path, scene_path)["similarity"]
+            metadata = dict(umbrella.metadata_json or {})
+            metadata["similarity"] = similarity
+            umbrella.metadata_json = metadata
 
 
 def notify_umbrella_removed(umbrella_id: str) -> None:
@@ -246,6 +277,20 @@ def register_umbrella(session_id: str, db: Session = Depends(get_db)) -> dict:
         )
         db.add(umbrella)
         db.flush()
+        if has_phone_photo:
+            image_path = resolve_local_image_path(session.phone_photo_url)
+            if not image_path:
+                raise HTTPException(status_code=400, detail="Phone photo is not available to the vision service")
+            register_result = register_phone_photo(image_path)
+            umbrella.features = {
+                "registration_embedding": register_result["embedding"],
+                "registration_detection": register_result["detection"],
+                "registration_used_fallback": register_result["used_fallback"],
+                "model_version": register_result["model_version"],
+            }
+            umbrella.metadata_json = {
+                "registration_latency_ms": register_result["latency_ms"],
+            }
         session.status = "waiting_for_pi_detection"
         session.linked_umbrella_id = umbrella.id
         db.commit()
@@ -376,6 +421,51 @@ async def post_pi_event(
 
 
 # ---------------------------------------------------------------------------
+# Scene processing
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/scene/process")
+def process_scene(request: SceneProcessRequest, db: Session = Depends(get_db)) -> dict:
+    return process_scene_frame(
+        db,
+        camera_id=request.camera_id,
+        image_path=request.image_path,
+        image_url=request.image_url,
+        zone=request.zone,
+        timestamp=parse_timestamp(request.timestamp),
+    )
+
+
+@app.post("/api/scene/process-s3")
+def process_scene_s3(request: SceneS3ProcessRequest, db: Session = Depends(get_db)) -> dict:
+    timestamp = parse_timestamp(request.timestamp) if request.timestamp else None
+    return process_s3_object(
+        db,
+        bucket=request.bucket,
+        key=request.key,
+        camera_id=request.camera_id,
+        zone=request.zone,
+        last_modified=timestamp,
+    )
+
+
+@app.post("/api/scene/poll-s3")
+def poll_scene_s3(request: SceneS3PollRequest, db: Session = Depends(get_db)) -> dict:
+    return process_new_s3_frames(
+        db,
+        bucket=request.bucket,
+        prefix=request.prefix,
+        max_keys=request.max_keys,
+    )
+
+
+@app.post("/api/scene/{camera_id}/reset")
+def reset_scene(camera_id: str, db: Session = Depends(get_db)) -> dict:
+    return reset_scene_state(db, camera_id)
+
+
+# ---------------------------------------------------------------------------
 # Dashboard
 # ---------------------------------------------------------------------------
 
@@ -408,4 +498,3 @@ def dashboard_events(limit: int = 30, db: Session = Depends(get_db)) -> list[dic
 def dashboard_umbrellas(limit: int = 30, db: Session = Depends(get_db)) -> list[dict]:
     umbrellas = db.scalars(select(models.Umbrella).order_by(models.Umbrella.checkin_time.desc()).limit(limit)).all()
     return [umbrella_to_dict(umbrella) for umbrella in umbrellas]
-
