@@ -97,11 +97,11 @@ matching:
     fuse_weight_embedding: 0.7
     fuse_weight_hist: 0.3
   dino:
-    threshold: 0.60
-    ambiguity_lo: 0.45
-    ambiguity_hi: 0.70
-    fuse_weight_embedding: 0.7
-    fuse_weight_hist: 0.3
+    threshold: 0.58
+    ambiguity_lo: 0.50
+    ambiguity_hi: 0.85
+    fuse_weight_embedding: 1.0
+    fuse_weight_hist: 0.0
 
 dino:
   inference:
