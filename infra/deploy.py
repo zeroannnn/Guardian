@@ -997,6 +997,80 @@ VISION_WEIGHTS_S3_PREFIX = "vision-weights"
 VISION_LOCAL_WEIGHTS = (
     "vision/artifacts/yolo11s-kaggle-latest/best.pt"
 )
+REPO_TARBALL_S3_PREFIX = "repo"
+REPO_TARBALL_LATEST_KEY = f"{REPO_TARBALL_S3_PREFIX}/latest.tar.gz"
+
+
+def upload_repo_tarball(env: dict[str, str]) -> str:
+    """Pack HEAD into a tarball, upload to S3 for EC2 user-data to fetch.
+
+    Avoids needing GitHub credentials on the EC2 (the gttthuang/Guardian-Rack
+    repo is private). Re-runnable: every push of code changes followed by
+    `--push-code` re-uploads `latest.tar.gz` so a `git pull`-equivalent on the
+    EC2 is just `aws s3 cp s3://.../latest.tar.gz - | tar xzf -`.
+
+    Strategy: `git archive HEAD` if working tree is clean; otherwise tar the
+    working tree directly so uncommitted edits land on the EC2 too.
+    """
+    import subprocess
+
+    project_root = HERE.parent
+    bucket = env["S3_BUCKET"]
+    sha = "manual"
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(project_root), "rev-parse", "--short", "HEAD"],
+            text=True,
+        ).strip()
+    except Exception:
+        log.warning("could not resolve git sha; using 'manual' tag")
+
+    sha_key = f"{REPO_TARBALL_S3_PREFIX}/guardian-rack-{sha}.tar.gz"
+    tmp = project_root / ".repo-bundle.tar.gz"
+    try:
+        try:
+            dirty = bool(subprocess.check_output(
+                ["git", "-C", str(project_root), "status", "--porcelain"],
+                text=True,
+            ).strip())
+        except Exception:
+            dirty = True
+
+        if dirty:
+            log.info("packing working tree (dirty) -> %s", tmp.name)
+            # Use git ls-files + tar to respect .gitignore, then add untracked-but-needed files.
+            # Simpler: tar the whole tree but exclude heavy/junk dirs.
+            subprocess.run(
+                [
+                    "tar", "-czf", str(tmp),
+                    "--exclude=.git", "--exclude=.venv", "--exclude=node_modules",
+                    "--exclude=__pycache__", "--exclude=.pytest_cache",
+                    "--exclude=frontend/dist", "--exclude=guardian_dev.db",
+                    "--exclude=vision/runs", "--exclude=vision/datasets",
+                    "--exclude=backend/app/static_uploads",
+                    "--exclude=.repo-bundle.tar.gz",
+                    "-C", str(project_root), ".",
+                ],
+                check=True,
+            )
+        else:
+            log.info("packing git HEAD %s -> %s", sha, tmp.name)
+            subprocess.run(
+                [
+                    "git", "-C", str(project_root),
+                    "archive", "--format=tar.gz", "-o", str(tmp), "HEAD",
+                ],
+                check=True,
+            )
+        s3 = boto3.client("s3", region_name=env["AWS_REGION"])
+        log.info("uploading -> s3://%s/%s", bucket, REPO_TARBALL_LATEST_KEY)
+        s3.upload_file(str(tmp), bucket, REPO_TARBALL_LATEST_KEY)
+        log.info("uploading -> s3://%s/%s (immutable copy)", bucket, sha_key)
+        s3.upload_file(str(tmp), bucket, sha_key)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return f"s3://{bucket}/{REPO_TARBALL_LATEST_KEY}"
 
 
 def _latest_al2023_ami(region: str) -> str:
@@ -1165,7 +1239,8 @@ def ensure_vision_ec2(env: dict[str, str]) -> str:
     """Create or reuse the vision EC2 instance, return its public IP (Elastic IP if allocated)."""
     region = env["AWS_REGION"]
     name_tag = env.get("VISION_INSTANCE_NAME", "guardianrack-vision")
-    instance_type = env.get("VISION_INSTANCE_TYPE", "t3.xlarge")
+    # See note in ensure_single_vm_ec2: voclabs Pvoclabs2 caps at *.large.
+    instance_type = env.get("VISION_INSTANCE_TYPE", "t3.large")
     ec2 = boto3.client("ec2", region_name=region)
 
     # If we already have an instance with this name tag (running OR stopped), reuse it.
@@ -1424,10 +1499,9 @@ def _single_vm_user_data(env: dict[str, str]) -> str:
     All paths under /opt/Guardian-Rack. Logs to /var/log/guardianrack-bootstrap.log.
     """
     bucket = env["S3_BUCKET"]
-    repo_url = env.get("VISION_REPO_URL", "https://github.com/gttthuang/Guardian-Rack.git")
-    repo_ref = env.get("VISION_REPO_REF", "dev/aws-deploy")
     weights_key = f"{VISION_WEIGHTS_S3_PREFIX}/best.pt"
     weights_dest = "/opt/Guardian-Rack/vision/artifacts/yolo11s-kaggle-latest/best.pt"
+    repo_key = REPO_TARBALL_LATEST_KEY
     sns_topic_arn = env.get("SNS_ALERT_TOPIC_ARN", "")
     aws_region = env["AWS_REGION"]
     iot_topic_prefix = env.get("IOT_TOPIC_PREFIX", "guardianrack")
@@ -1439,19 +1513,20 @@ echo "guardianrack single-vm bootstrap starting at $(date -Iseconds)"
 
 # --- 1. system packages -----------------------------------------------------
 dnf update -y
-dnf install -y git python3.12 python3.12-pip awscli tar gzip nginx
+dnf install -y python3.12 python3.12-pip awscli tar gzip nginx
 
 # Node.js 20 from NodeSource
 curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
 dnf install -y nodejs
 
-# --- 2. clone repo ----------------------------------------------------------
-cd /opt
-if [ ! -d Guardian-Rack ]; then
-  git clone --depth 1 --branch {repo_ref} {repo_url} Guardian-Rack
-fi
-cd Guardian-Rack
-chown -R root:root .
+# --- 2. download repo tarball from S3 (private repo workaround) -------------
+# Backend Lambda forwarder + this EC2 share the same LabInstanceProfile, so
+# `aws s3 cp` on a private bucket prefix is the simplest way to ship the code.
+mkdir -p /opt/Guardian-Rack
+cd /opt/Guardian-Rack
+aws s3 cp s3://{bucket}/{repo_key} /tmp/guardian-rack.tar.gz
+tar xzf /tmp/guardian-rack.tar.gz -C /opt/Guardian-Rack
+chown -R root:root /opt/Guardian-Rack
 
 # --- 3. python venv + deps + YOLO weights -----------------------------------
 python3.12 -m venv .venv
@@ -1593,7 +1668,11 @@ def ensure_single_vm_ec2(env: dict[str, str]) -> str:
     """Provision the single demo EC2: t3.xlarge + EIP + nginx :80."""
     region = env["AWS_REGION"]
     name_tag = env.get("SINGLE_VM_INSTANCE_NAME", "guardianrack-demo")
-    instance_type = env.get("SINGLE_VM_INSTANCE_TYPE", "t3.xlarge")
+    # voclabs Pvoclabs2 explicitly denies t3.xlarge despite the Foundation Services
+    # Guide listing it. Confirmed via dry-run on 2026-05-08 — only sizes through
+    # `*.large` are allowed. t3.large = 2 vCPU / 8 GB RAM is enough for our vision
+    # pipeline (~2.5 GB after model load) but inference is ~4-5 s instead of ~3 s.
+    instance_type = env.get("SINGLE_VM_INSTANCE_TYPE", "t3.large")
     ec2 = boto3.client("ec2", region_name=region)
 
     # Reuse if already exists by tag.
@@ -1714,6 +1793,51 @@ def start_single_vm(env: dict[str, str]) -> str:
     env["SINGLE_VM_PUBLIC_IP"] = public_ip
     log.info("single-VM running at http://%s/ (allow ~30-60s for systemd units to settle)", public_ip)
     return public_ip
+
+
+def push_code_to_running_vm(env: dict[str, str]) -> None:
+    """SSM the running single-VM to re-download the latest tarball + restart services."""
+    region = env["AWS_REGION"]
+    name_tag = env.get("SINGLE_VM_INSTANCE_NAME", "guardianrack-demo")
+    bucket = env["S3_BUCKET"]
+    ec2 = boto3.client("ec2", region_name=region)
+    instances = ec2.describe_instances(
+        Filters=[
+            {"Name": "tag:Name", "Values": [name_tag]},
+            {"Name": "instance-state-name", "Values": ["running"]},
+        ]
+    )
+    instance_id = None
+    for res in instances["Reservations"]:
+        for inst in res["Instances"]:
+            instance_id = inst["InstanceId"]
+            break
+        if instance_id:
+            break
+    if not instance_id:
+        log.info("no running single-VM; tarball uploaded but no live instance to refresh")
+        return
+
+    ssm = boto3.client("ssm", region_name=region)
+    cmds = [
+        "set -euxo pipefail",
+        "cd /opt/Guardian-Rack",
+        f"aws s3 cp s3://{bucket}/{REPO_TARBALL_LATEST_KEY} /tmp/guardian-rack.tar.gz",
+        "tar xzf /tmp/guardian-rack.tar.gz -C /opt/Guardian-Rack",
+        "chown -R root:root /opt/Guardian-Rack",
+        # If frontend changed, rebuild it
+        "( cd frontend && VITE_API_BASE='' npm install --silent && VITE_API_BASE='' npm run build )",
+        "systemctl restart guardianrack-vision guardianrack-backend",
+        "nginx -t && systemctl reload nginx",
+        "echo 'push-code complete'",
+    ]
+    log.info("SSM-pushing tarball + restarting services on %s", instance_id)
+    resp = ssm.send_command(
+        InstanceIds=[instance_id],
+        DocumentName="AWS-RunShellScript",
+        Parameters={"commands": cmds, "executionTimeout": ["600"]},
+    )
+    log.info("SSM command id: %s (poll status with `aws ssm get-command-invocation`)", resp["Command"]["CommandId"])
 
 
 def stop_single_vm(env: dict[str, str]) -> None:
@@ -1898,6 +2022,7 @@ def main() -> int:
     parser.add_argument("--upload-vision-weights", action="store_true", help="Upload local YOLO best.pt to S3 for the EC2 user-data to fetch")
     parser.add_argument("--start-single-vm", action="store_true", help="Start (or wake) the single-VM demo EC2 instance")
     parser.add_argument("--stop-single-vm", action="store_true", help="Stop the single-VM demo EC2 (EBS + EIP retained)")
+    parser.add_argument("--push-code", action="store_true", help="Tar HEAD (or working tree) + upload to S3, then SSM-restart systemd units on the single-VM if it's running")
     args = parser.parse_args()
     env = load_env()
     env.setdefault("AWS_REGION", "us-east-1")
@@ -1936,6 +2061,16 @@ def main() -> int:
     if args.stop_single_vm:
         assert_voclabs(env)
         stop_single_vm(env)
+        return 0
+
+    if args.push_code:
+        assert_voclabs(env)
+        upload_repo_tarball(env)
+        # Best-effort: SSM the running single-VM to refetch + restart systemd.
+        try:
+            push_code_to_running_vm(env)
+        except Exception as exc:
+            log.warning("could not push to running EC2: %s (tarball still on S3 for next launch)", exc)
         return 0
 
     if args.rebuild_backend_image:
@@ -2034,6 +2169,8 @@ def main() -> int:
                 "Either commit best.pt or run --upload-vision-weights first.",
                 VISION_LOCAL_WEIGHTS,
             )
+        # Pack repo tarball + upload (private-repo workaround so EC2 doesn't need GitHub creds).
+        upload_repo_tarball(env)
         ip = ensure_single_vm_ec2(env)
         # Repoint Pi forwarder Lambda at the new single-VM backend.
         try:
