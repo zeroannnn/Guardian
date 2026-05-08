@@ -88,6 +88,9 @@ def load_env() -> dict[str, str]:
         "VISION_SG_NAME", "VISION_KEY_PAIR_NAME",
         "VISION_REPO_REF", "VISION_REPO_URL", "VISION_API_KEY",
         "VISION_IDLE_STOP_RULE_NAME", "VISION_IDLE_CPU_PCT", "VISION_IDLE_MINUTES",
+        # Single-VM demo (the simplest path: nginx + uvicorn + uvicorn + sqlite on one EC2)
+        "SINGLE_VM_INSTANCE_ID", "SINGLE_VM_INSTANCE_NAME", "SINGLE_VM_INSTANCE_TYPE",
+        "SINGLE_VM_SG_NAME", "SINGLE_VM_PUBLIC_IP",
     ):
         if os.environ.get(k):
             env[k] = os.environ[k]
@@ -1344,6 +1347,396 @@ def stop_vision(env: dict[str, str]) -> None:
     ec2.stop_instances(InstanceIds=instance_ids)
 
 
+# ---------------------------------------------------------------------------
+# Single-VM "everything on one EC2" demo path
+# ---------------------------------------------------------------------------
+#
+# This is the simplest possible deploy: clone the repo onto a t3.xlarge,
+# run vision + backend uvicorn as systemd units on localhost ports, build
+# the SPA to dist/, serve everything through nginx :80. Mirrors what
+# `docs/manual-test-guide.md` describes for laptop dev. Drops every Lambda /
+# RDS / CloudFront / ECR moving part because demo doesn't need them.
+#
+# Run with: `python infra/deploy.py --step single-vm`
+# Result:   `http://<ELASTIC_IP>/checkin` works on phones over LTE.
+
+
+def _ensure_single_vm_security_group(env: dict[str, str]) -> str:
+    """Open :80 + :22 from anywhere on the default VPC."""
+    region = env["AWS_REGION"]
+    sg_name = env.get("SINGLE_VM_SG_NAME", "guardianrack-demo-sg")
+    ec2 = boto3.client("ec2", region_name=region)
+    vpcs = ec2.describe_vpcs(Filters=[{"Name": "isDefault", "Values": ["true"]}])["Vpcs"]
+    if not vpcs:
+        raise SystemExit("voclabs default VPC not found; cannot place single-VM EC2")
+    vpc_id = vpcs[0]["VpcId"]
+
+    existing = ec2.describe_security_groups(
+        Filters=[
+            {"Name": "vpc-id", "Values": [vpc_id]},
+            {"Name": "group-name", "Values": [sg_name]},
+        ]
+    )["SecurityGroups"]
+    if existing:
+        sg_id = existing[0]["GroupId"]
+        log.info("single-VM SG %s already exists: %s", sg_name, sg_id)
+    else:
+        log.info("creating single-VM SG %s in vpc %s", sg_name, vpc_id)
+        sg_id = ec2.create_security_group(
+            GroupName=sg_name,
+            Description="GuardianRack single-VM demo: nginx :80 + ssh",
+            VpcId=vpc_id,
+        )["GroupId"]
+
+    for rule in (
+        {"FromPort": 80, "ToPort": 80, "Description": "nginx http"},
+        {"FromPort": 22, "ToPort": 22, "Description": "ssh for debug"},
+    ):
+        try:
+            ec2.authorize_security_group_ingress(
+                GroupId=sg_id,
+                IpPermissions=[{
+                    "IpProtocol": "tcp",
+                    "FromPort": rule["FromPort"],
+                    "ToPort": rule["ToPort"],
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0", "Description": rule["Description"]}],
+                }],
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "InvalidPermission.Duplicate":
+                raise
+    return sg_id
+
+
+def _single_vm_user_data(env: dict[str, str]) -> str:
+    """Cloud-init that does the manual-test-guide.md flow unattended.
+
+    Phases:
+      1. system packages (Python 3.12, Node 20, git, nginx)
+      2. clone GuardianRack repo
+      3. Python venv + backend + vision deps + YOLO weights from S3
+      4. pre-warm DINOv2/CLIP via pipeline import
+      5. npm install + npm run build with VITE_API_BASE='' (same-origin)
+      6. reset SQLite DB
+      7. systemd units for vision (:8001 localhost) + backend (:8000 localhost)
+      8. nginx config: / -> dist/, /api/* + /uploads/* -> :8000
+
+    All paths under /opt/Guardian-Rack. Logs to /var/log/guardianrack-bootstrap.log.
+    """
+    bucket = env["S3_BUCKET"]
+    repo_url = env.get("VISION_REPO_URL", "https://github.com/gttthuang/Guardian-Rack.git")
+    repo_ref = env.get("VISION_REPO_REF", "dev/aws-deploy")
+    weights_key = f"{VISION_WEIGHTS_S3_PREFIX}/best.pt"
+    weights_dest = "/opt/Guardian-Rack/vision/artifacts/yolo11s-kaggle-latest/best.pt"
+    sns_topic_arn = env.get("SNS_ALERT_TOPIC_ARN", "")
+    aws_region = env["AWS_REGION"]
+    iot_topic_prefix = env.get("IOT_TOPIC_PREFIX", "guardianrack")
+    return f"""#!/bin/bash
+set -euxo pipefail
+
+exec > /var/log/guardianrack-bootstrap.log 2>&1
+echo "guardianrack single-vm bootstrap starting at $(date -Iseconds)"
+
+# --- 1. system packages -----------------------------------------------------
+dnf update -y
+dnf install -y git python3.12 python3.12-pip awscli tar gzip nginx
+
+# Node.js 20 from NodeSource
+curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
+dnf install -y nodejs
+
+# --- 2. clone repo ----------------------------------------------------------
+cd /opt
+if [ ! -d Guardian-Rack ]; then
+  git clone --depth 1 --branch {repo_ref} {repo_url} Guardian-Rack
+fi
+cd Guardian-Rack
+chown -R root:root .
+
+# --- 3. python venv + deps + YOLO weights -----------------------------------
+python3.12 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r vision/requirements.txt
+.venv/bin/pip install -r backend/requirements.txt
+
+mkdir -p vision/artifacts/yolo11s-kaggle-latest
+aws s3 cp s3://{bucket}/{weights_key} {weights_dest}
+
+# --- 4. pre-warm DINOv2 + CLIP cache so first request is fast ---------------
+PYTHONPATH=. .venv/bin/python - <<'PYEOF'
+from vision.pipeline import UmbrellaPipeline
+pipe = UmbrellaPipeline()
+print("pipeline loaded:", pipe.model_version)
+PYEOF
+
+# --- 5. frontend build (same-origin so nginx can route /api/*) --------------
+cd frontend
+VITE_API_BASE="" npm install
+VITE_API_BASE="" npm run build
+cd ..
+
+# --- 6. SQLite db bootstrap -------------------------------------------------
+PYTHONPATH=backend DATABASE_URL="sqlite:////opt/Guardian-Rack/guardian_dev.db" \
+  .venv/bin/python -m scripts.reset_db
+
+# --- 7. systemd units -------------------------------------------------------
+cat > /etc/systemd/system/guardianrack-vision.service <<'UNIT'
+[Unit]
+Description=GuardianRack Vision Service (DINOv2 + YOLO)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/Guardian-Rack
+Environment=PYTHONPATH=/opt/Guardian-Rack
+ExecStart=/opt/Guardian-Rack/.venv/bin/uvicorn vision.service:app --host 127.0.0.1 --port 8001
+Restart=on-failure
+RestartSec=10
+User=root
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/guardianrack-backend.service <<UNIT
+[Unit]
+Description=GuardianRack Backend (FastAPI)
+After=network-online.target guardianrack-vision.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/Guardian-Rack
+Environment=PYTHONPATH=/opt/Guardian-Rack/backend
+Environment=DATABASE_URL=sqlite:////opt/Guardian-Rack/guardian_dev.db
+Environment=USE_AWS={"true" if sns_topic_arn else "false"}
+Environment=AWS_REGION={aws_region}
+Environment=AWS_S3_BUCKET={bucket}
+Environment=VISION_SERVICE_URL=http://127.0.0.1:8001
+Environment=SNS_ALERT_TOPIC_ARN={sns_topic_arn}
+Environment=IOT_TOPIC_PREFIX={iot_topic_prefix}
+Environment=UPLOAD_DIR=/opt/Guardian-Rack/backend/app/static_uploads
+Environment=CORS_ORIGINS=
+ExecStart=/opt/Guardian-Rack/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=10
+User=root
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now guardianrack-vision
+systemctl enable --now guardianrack-backend
+
+# --- 8. nginx config --------------------------------------------------------
+cat > /etc/nginx/conf.d/guardianrack.conf <<'NGINX'
+server {{
+  listen 80 default_server;
+  server_name _;
+  root /opt/Guardian-Rack/frontend/dist;
+
+  # Phone photos can be 1-5MB; default 1m is too small.
+  client_max_body_size 20m;
+
+  # SPA fallback: any unknown path serves index.html so React Router works.
+  location / {{
+    try_files $uri $uri/ /index.html;
+  }}
+
+  # Backend FastAPI on 127.0.0.1:8000
+  location /api/ {{
+    proxy_pass http://127.0.0.1:8000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 60s;
+  }}
+
+  # Backend serves /uploads/* via FastAPI StaticFiles mount.
+  location /uploads/ {{
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+  }}
+
+  # FastAPI auto-docs (handy for debugging).
+  location /docs {{
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $host;
+  }}
+  location /openapi.json {{
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $host;
+  }}
+  location /health {{
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $host;
+  }}
+}}
+NGINX
+
+# AL2023's default nginx.conf already includes /etc/nginx/conf.d/*.conf, but
+# it ships an inline default server block on :80 — drop it or it wins.
+sed -i '/server {{/,/^\\}}/d' /etc/nginx/nginx.conf || true
+
+systemctl enable --now nginx
+nginx -t && systemctl reload nginx
+
+echo "guardianrack single-vm bootstrap complete at $(date -Iseconds)"
+"""
+
+
+def ensure_single_vm_ec2(env: dict[str, str]) -> str:
+    """Provision the single demo EC2: t3.xlarge + EIP + nginx :80."""
+    region = env["AWS_REGION"]
+    name_tag = env.get("SINGLE_VM_INSTANCE_NAME", "guardianrack-demo")
+    instance_type = env.get("SINGLE_VM_INSTANCE_TYPE", "t3.xlarge")
+    ec2 = boto3.client("ec2", region_name=region)
+
+    # Reuse if already exists by tag.
+    existing = ec2.describe_instances(
+        Filters=[
+            {"Name": "tag:Name", "Values": [name_tag]},
+            {"Name": "instance-state-name", "Values": ["pending", "running", "stopped", "stopping"]},
+        ]
+    )
+    instance_id = None
+    for res in existing["Reservations"]:
+        for inst in res["Instances"]:
+            instance_id = inst["InstanceId"]
+            log.info("single-VM EC2 %s already exists: %s (state=%s)", name_tag, instance_id, inst["State"]["Name"])
+            break
+        if instance_id:
+            break
+
+    sg_id = _ensure_single_vm_security_group(env)
+    profile_name = _find_lab_instance_profile(env)
+
+    if not instance_id:
+        ami = _latest_al2023_ami(region)
+        log.info("launching single-VM EC2 (type=%s, AMI=%s)", instance_type, ami)
+        run_args: dict = {
+            "ImageId": ami,
+            "InstanceType": instance_type,
+            "MinCount": 1, "MaxCount": 1,
+            "SecurityGroupIds": [sg_id],
+            "UserData": _single_vm_user_data(env),
+            "BlockDeviceMappings": [{
+                "DeviceName": "/dev/xvda",
+                "Ebs": {
+                    "VolumeSize": 30,
+                    "VolumeType": "gp3",
+                    "DeleteOnTermination": True,
+                    "Encrypted": True,
+                },
+            }],
+            "TagSpecifications": [
+                {"ResourceType": "instance", "Tags": [
+                    {"Key": "Name", "Value": name_tag},
+                    {"Key": "Project", "Value": "GuardianRack"},
+                    {"Key": "Role", "Value": "single-vm-demo"},
+                ]},
+                {"ResourceType": "volume", "Tags": [
+                    {"Key": "Name", "Value": f"{name_tag}-root"},
+                    {"Key": "Project", "Value": "GuardianRack"},
+                ]},
+            ],
+            "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled"},
+            "CreditSpecification": {"CpuCredits": "unlimited"},
+        }
+        if env.get("VISION_KEY_PAIR_NAME"):
+            run_args["KeyName"] = env["VISION_KEY_PAIR_NAME"]
+        if profile_name:
+            run_args["IamInstanceProfile"] = {"Name": profile_name}
+        instance_id = ec2.run_instances(**run_args)["Instances"][0]["InstanceId"]
+        log.info("waiting for instance %s to become running", instance_id)
+        ec2.get_waiter("instance_running").wait(InstanceIds=[instance_id])
+
+    env["SINGLE_VM_INSTANCE_ID"] = instance_id
+
+    # Allocate / reuse Elastic IP keyed by the same Name tag (separate from vision EIP).
+    addrs = ec2.describe_addresses(Filters=[{"Name": "tag:Name", "Values": [name_tag]}])["Addresses"]
+    if addrs:
+        addr = addrs[0]
+        log.info("reusing Elastic IP %s for single-VM", addr["PublicIp"])
+        if addr.get("InstanceId") != instance_id:
+            ec2.associate_address(AllocationId=addr["AllocationId"], InstanceId=instance_id)
+        public_ip = addr["PublicIp"]
+    else:
+        log.info("allocating Elastic IP for single-VM")
+        alloc = ec2.allocate_address(
+            Domain="vpc",
+            TagSpecifications=[{"ResourceType": "elastic-ip", "Tags": [
+                {"Key": "Name", "Value": name_tag},
+                {"Key": "Project", "Value": "GuardianRack"},
+            ]}],
+        )
+        ec2.associate_address(AllocationId=alloc["AllocationId"], InstanceId=instance_id)
+        public_ip = alloc["PublicIp"]
+
+    env["SINGLE_VM_PUBLIC_IP"] = public_ip
+    log.warning(
+        "single-VM EC2 user-data is now running asynchronously. "
+        "First boot takes ~8-12 min (apt + npm install + DINO pre-warm). "
+        "Tail /var/log/guardianrack-bootstrap.log via Session Manager (`aws ssm start-session --target %s`). "
+        "Demo URL when ready: http://%s/checkin",
+        instance_id, public_ip,
+    )
+    return public_ip
+
+
+def start_single_vm(env: dict[str, str]) -> str:
+    """Start (or wake) the single-VM EC2; return its EIP."""
+    region = env["AWS_REGION"]
+    name_tag = env.get("SINGLE_VM_INSTANCE_NAME", "guardianrack-demo")
+    ec2 = boto3.client("ec2", region_name=region)
+    instances = ec2.describe_instances(
+        Filters=[{"Name": "tag:Name", "Values": [name_tag]}],
+    )
+    instance_id = None
+    for res in instances["Reservations"]:
+        for inst in res["Instances"]:
+            instance_id = inst["InstanceId"]
+            break
+        if instance_id:
+            break
+    if not instance_id:
+        raise SystemExit(f"no single-VM instance with tag Name={name_tag}; run --step single-vm first")
+    ec2.start_instances(InstanceIds=[instance_id])
+    ec2.get_waiter("instance_running").wait(InstanceIds=[instance_id])
+    addrs = ec2.describe_addresses(Filters=[{"Name": "tag:Name", "Values": [name_tag]}])["Addresses"]
+    if addrs and addrs[0].get("InstanceId") != instance_id:
+        ec2.associate_address(AllocationId=addrs[0]["AllocationId"], InstanceId=instance_id)
+    public_ip = addrs[0]["PublicIp"] if addrs else ""
+    env["SINGLE_VM_PUBLIC_IP"] = public_ip
+    log.info("single-VM running at http://%s/ (allow ~30-60s for systemd units to settle)", public_ip)
+    return public_ip
+
+
+def stop_single_vm(env: dict[str, str]) -> None:
+    """Stop the single-VM EC2 (preserves EBS + EIP)."""
+    region = env["AWS_REGION"]
+    name_tag = env.get("SINGLE_VM_INSTANCE_NAME", "guardianrack-demo")
+    ec2 = boto3.client("ec2", region_name=region)
+    instances = ec2.describe_instances(
+        Filters=[{"Name": "tag:Name", "Values": [name_tag]}],
+    )
+    instance_ids = [
+        inst["InstanceId"]
+        for res in instances["Reservations"]
+        for inst in res["Instances"]
+        if inst["State"]["Name"] in {"pending", "running"}
+    ]
+    if not instance_ids:
+        log.info("no running single-VM with tag %s; nothing to stop", name_tag)
+        return
+    log.info("stopping %s", instance_ids)
+    ec2.stop_instances(InstanceIds=instance_ids)
+
+
 def ensure_sns_alert_topic(env: dict[str, str]) -> str | None:
     """Create the alert topic + subscribe configured emails. voclabs allows SNS."""
     name = env.get("SNS_ALERT_TOPIC_NAME", "").strip()
@@ -1472,6 +1865,7 @@ def print_summary(env: dict[str, str]) -> None:
         "BACKEND_LAMBDA_ARN", "BACKEND_FUNCTION_URL",
         "WEB_BUCKET", "CLOUDFRONT_DISTRIBUTION_ID", "CLOUDFRONT_DOMAIN",
         "VISION_INSTANCE_ID", "VISION_PUBLIC_IP",
+        "SINGLE_VM_INSTANCE_ID", "SINGLE_VM_PUBLIC_IP",
     ):
         v = env.get(k, "(unset)")
         # Hide DATABASE_URL master password
@@ -1490,6 +1884,7 @@ def main() -> int:
             "rds", "ecr", "build-backend", "backend-lambda",
             "web-bucket", "cloudfront", "prewarm",
             "vision-ec2", "vision-idle-alarm",
+            "single-vm",
             "all",
         ],
         default="all",
@@ -1501,6 +1896,8 @@ def main() -> int:
     parser.add_argument("--start-vision", action="store_true", help="Start the vision EC2 instance (call before demos to pre-warm)")
     parser.add_argument("--stop-vision", action="store_true", help="Stop the vision EC2 instance (EBS preserved, EIP retained)")
     parser.add_argument("--upload-vision-weights", action="store_true", help="Upload local YOLO best.pt to S3 for the EC2 user-data to fetch")
+    parser.add_argument("--start-single-vm", action="store_true", help="Start (or wake) the single-VM demo EC2 instance")
+    parser.add_argument("--stop-single-vm", action="store_true", help="Stop the single-VM demo EC2 (EBS + EIP retained)")
     args = parser.parse_args()
     env = load_env()
     env.setdefault("AWS_REGION", "us-east-1")
@@ -1528,6 +1925,17 @@ def main() -> int:
     if args.stop_vision:
         assert_voclabs(env)
         stop_vision(env)
+        return 0
+
+    if args.start_single_vm:
+        assert_voclabs(env)
+        ip = start_single_vm(env)
+        print(f"\nsingle-VM running at http://{ip}/\n")
+        return 0
+
+    if args.stop_single_vm:
+        assert_voclabs(env)
+        stop_single_vm(env)
         return 0
 
     if args.rebuild_backend_image:
@@ -1612,6 +2020,27 @@ def main() -> int:
     elif args.step == "vision-ec2":
         ensure_vision_ec2(env)
         ensure_vision_idle_stop_alarm(env)
+    elif args.step == "single-vm":
+        # Existing IoT/SNS infra still wanted (Pi events). Bucket + SNS topic only.
+        ensure_bucket(env)
+        ensure_sns_alert_topic(env)
+        # Upload YOLO weights if local file present + not yet in S3.
+        weights_path = HERE.parent / VISION_LOCAL_WEIGHTS
+        if weights_path.exists():
+            upload_vision_weights(env)
+        else:
+            log.warning(
+                "%s missing locally; user-data will fail to download YOLO weights. "
+                "Either commit best.pt or run --upload-vision-weights first.",
+                VISION_LOCAL_WEIGHTS,
+            )
+        ip = ensure_single_vm_ec2(env)
+        # Repoint Pi forwarder Lambda at the new single-VM backend.
+        try:
+            update_backend_url(env, f"http://{ip}")
+        except ClientError as exc:
+            log.warning("could not auto-update Pi forwarder BACKEND_URL: %s", exc)
+        log.info("single-VM provisioning kicked off; demo URL: http://%s/checkin", ip)
     elif args.step == "vision-idle-alarm":
         # Look up instance ID by tag if not in env
         if not env.get("VISION_INSTANCE_ID"):

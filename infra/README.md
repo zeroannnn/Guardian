@@ -18,6 +18,21 @@ Serverless / Fargate scale-to-zero: every "elegant" path has 20–45 s first-req
 cold-start that breaks live-demo UX, while t3.xlarge stop/start hits ~30 s once warmed
 and ~$5/wk during a demo week. See plan + research doc.
 
+**Single-VM demo path (added 2026-05-07):**
+For "just demo it on one box" we have a third path that drops Lambda / RDS /
+CloudFront / ECR entirely and runs nginx + backend uvicorn + vision uvicorn +
+SQLite all on the same `t3.xlarge` (mirrors `docs/manual-test-guide.md`):
+
+```powershell
+.\.venv\Scripts\python.exe infra\deploy.py --step single-vm
+# Wait ~8-12 min for first-boot user-data (apt + npm install + DINO pre-warm)
+# Demo URL: http://<SINGLE_VM_PUBLIC_IP>/checkin
+```
+
+Use this when you want fastest time-to-demo and don't need horizontal scale.
+Pi events still flow through IoT Rules → forwarder Lambda → backend, just with
+`BACKEND_URL=http://<SINGLE_VM_PUBLIC_IP>` (auto-set by `--step single-vm`).
+
 SES verification runs best-effort and is silently skipped in voclabs since `ses:*` is
 fully blocked there — alerts go through SNS instead.
 
@@ -117,6 +132,7 @@ AWS deployment plan steps:
 .\.venv\Scripts\python.exe infra\deploy.py --step prewarm          # EventBridge rule rate(4 min) -> /health
 .\.venv\Scripts\python.exe infra\deploy.py --upload-vision-weights # one-shot YOLO best.pt -> S3
 .\.venv\Scripts\python.exe infra\deploy.py --step vision-ec2       # EC2 t3.xlarge + Elastic IP + idle-stop alarm
+.\.venv\Scripts\python.exe infra\deploy.py --step single-vm        # all-in-one demo box (nginx + backend + vision + sqlite)
 ```
 
 Common operations:
@@ -124,9 +140,46 @@ Common operations:
 ```powershell
 .\.venv\Scripts\python.exe infra\deploy.py --rebuild-backend-image  # after backend code change: build + push + lambda-update
 .\.venv\Scripts\python.exe infra\deploy.py --frontend-sync          # after FE change: build + s3 sync + cf invalidate
-.\.venv\Scripts\python.exe infra\deploy.py --start-vision           # wake EC2 ~5 min before a demo
-.\.venv\Scripts\python.exe infra\deploy.py --stop-vision            # explicitly stop EC2 (auto-stop alarm also fires after idle)
+.\.venv\Scripts\python.exe infra\deploy.py --start-vision           # wake vision EC2 ~5 min before a demo
+.\.venv\Scripts\python.exe infra\deploy.py --stop-vision            # stop vision EC2 (auto-stop alarm also fires after idle)
+.\.venv\Scripts\python.exe infra\deploy.py --start-single-vm        # wake single-VM demo box
+.\.venv\Scripts\python.exe infra\deploy.py --stop-single-vm         # stop single-VM demo box (EBS + EIP retained)
 .\.venv\Scripts\python.exe infra\deploy.py --stop-rds               # save lab credit between sessions (auto-restart in 7 days)
+```
+
+## Single-VM walkthrough (the simplest demo)
+
+```powershell
+# 0. confirm voclabs session
+aws sts get-caller-identity
+
+# 1. one-shot YOLO weights upload (only needed first time / after retraining)
+.\.venv\Scripts\python.exe infra\deploy.py --upload-vision-weights
+
+# 2. provision the single-VM EC2
+.\.venv\Scripts\python.exe infra\deploy.py --step single-vm
+
+# Output prints "Demo URL: http://<EIP>/checkin" — the user-data is now
+# running asynchronously. Tail the bootstrap log:
+aws ssm start-session --target <instance-id>
+# inside: tail -f /var/log/guardianrack-bootstrap.log
+
+# 3. ~8-12 min later, the demo is live:
+#    http://<EIP>/checkin   — phone checkin
+#    http://<EIP>/dashboard — operator dashboard
+#    http://<EIP>/health    — backend health
+#    http://<EIP>/docs      — FastAPI auto-docs
+```
+
+Iteration after a code push:
+
+```powershell
+# SSH or Session Manager into the box, then:
+cd /opt/Guardian-Rack
+git pull
+sudo systemctl restart guardianrack-backend guardianrack-vision
+# If frontend changed, rebuild + nginx reload:
+cd frontend && npm run build && sudo nginx -s reload
 ```
 
 ## First-time AWS deployment (full plan)
@@ -256,3 +309,7 @@ If Lambda forwards but backend returns 404 (BACKEND_URL not set), update via
 | Vision returns 401 Unauthorized | `VISION_API_KEY` mismatch between Lambda env and EC2 systemd unit | re-run `--rebuild-backend-image` (rebuilds Lambda env) and SSM-shell into EC2 to confirm `cat /etc/systemd/system/guardianrack-vision.service` matches |
 | Lab session expired, EIP detached | voclabs reset cycles can drop EIP associations | re-run `--start-vision` (re-associates EIP idempotently) |
 | YOLO weights download fails on EC2 user-data | LabInstanceProfile missing or S3 perms blocked | run `--upload-vision-weights` from your laptop (writes via your voclabs creds), then re-launch EC2 |
+| Single-VM `:80` returns 502 | systemd unit not yet up; user-data still installing | tail `/var/log/guardianrack-bootstrap.log` via SSM; first boot is ~8-12 min |
+| Single-VM `npm run build` fails | Node not installed yet (race) or memory pressure | re-run `sudo bash /var/log/guardianrack-bootstrap.log` is wrong — instead `git pull && cd frontend && npm install && npm run build && sudo nginx -s reload` |
+| Single-VM nginx returns blank page | dist/ not built or default server block still wins | verify `/opt/Guardian-Rack/frontend/dist/index.html` exists; check `nginx -T` shows the guardianrack server block |
+| Phone photo upload returns 413 | nginx `client_max_body_size` too small | already set to 20m in our config; if exceeded, resize on phone client-side |
