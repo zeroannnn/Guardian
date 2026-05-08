@@ -1,0 +1,36 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "iot:Connect",
+      "Resource": "arn:aws:iot:us-east-1:080937457892:client/${iot:Connection.Thing.ThingName}"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iot:Publish",
+      "Resource": [
+        "arn:aws:iot:us-east-1:080937457892:topic/guardianrack/pi/*/events",
+        "arn:aws:iot:us-east-1:080937457892:topic/guardianrack/pi/*/heartbeat",
+        "arn:aws:iot:us-east-1:080937457892:topic/guardianrack/pi/*/ack",
+        "arn:aws:iot:us-east-1:080937457892:topic/guardianrack/control/*/upload-request"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iot:Subscribe",
+      "Resource": [
+        "arn:aws:iot:us-east-1:080937457892:topicfilter/guardianrack/pi/*/ack",
+        "arn:aws:iot:us-east-1:080937457892:topicfilter/guardianrack/control/*/+"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iot:Receive",
+      "Resource": [
+        "arn:aws:iot:us-east-1:080937457892:topic/guardianrack/pi/*/ack",
+        "arn:aws:iot:us-east-1:080937457892:topic/guardianrack/control/*/*"
+      ]
+    }
+  ]
+}
