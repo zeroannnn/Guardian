@@ -80,6 +80,16 @@ def similarity_variants(image: Image.Image) -> list[tuple[str, Image.Image]]:
         factor = max(0.0, 1.0 + delta)
         variants.append((f"sat_{delta:+.2f}", ImageEnhance.Color(image).enhance(factor)))
 
+    for value in config.get("brightness_delta", []):
+        delta = float(value)
+        factor = max(0.0, 1.0 + delta)
+        variants.append((f"bri_{delta:+.2f}", ImageEnhance.Brightness(image).enhance(factor)))
+
+    for value in config.get("contrast_delta", []):
+        delta = float(value)
+        factor = max(0.0, 1.0 + delta)
+        variants.append((f"con_{delta:+.2f}", ImageEnhance.Contrast(image).enhance(factor)))
+
     for value in config.get("translate_x_ratio", []):
         ratio = float(value)
         variants.append((f"tx_{ratio:+.2f}", _translate_variant(image, x_ratio=ratio)))
