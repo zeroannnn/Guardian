@@ -12,12 +12,14 @@ Choose backend via ``USE_AWS=true``. CloudFront URL prefix optional via
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 import logging
 from pathlib import Path
 import re
 import uuid
 
 from fastapi import UploadFile
+from PIL import Image, ImageOps
 
 from app.config import get_settings
 
@@ -33,6 +35,24 @@ def _safe_prefix(prefix: str) -> str:
 def _filename(file: UploadFile) -> str:
     suffix = Path(file.filename or "").suffix.lower() or ".jpg"
     return f"{uuid.uuid4().hex}{suffix}"
+
+
+async def _read_normalized_upload(file: UploadFile) -> tuple[bytes, str]:
+    body = await file.read()
+    content_type = file.content_type or "application/octet-stream"
+
+    if not content_type.startswith("image/"):
+        return body, content_type
+
+    try:
+        with Image.open(BytesIO(body)) as image:
+            normalized = ImageOps.exif_transpose(image).convert("RGB")
+            output = BytesIO()
+            normalized.save(output, format="JPEG", quality=92)
+            return output.getvalue(), "image/jpeg"
+    except Exception:
+        logger.warning("image normalization skipped for %s", file.filename, exc_info=True)
+        return body, content_type
 
 
 class StorageBackend:
@@ -82,11 +102,12 @@ class LocalStorage(StorageBackend):
 
     async def save_upload(self, file: UploadFile, prefix: str) -> str:
         prefix = _safe_prefix(prefix)
-        filename = _filename(file)
+        body, content_type = await _read_normalized_upload(file)
+        filename = f"{uuid.uuid4().hex}.jpg" if content_type == "image/jpeg" else _filename(file)
         target_dir = self.base_dir / prefix
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / filename
-        target.write_bytes(await file.read())
+        target.write_bytes(body)
         return self.get_public_url(f"{prefix}/{filename}")
 
     def get_public_url(self, path: str) -> str:
@@ -114,14 +135,15 @@ class S3Storage(StorageBackend):
 
     async def save_upload(self, file: UploadFile, prefix: str) -> str:
         prefix = _safe_prefix(prefix)
-        key = f"{prefix}/{_filename(file)}"
-        body = await file.read()
+        body, content_type = await _read_normalized_upload(file)
+        suffix = ".jpg" if content_type == "image/jpeg" else (Path(file.filename or "").suffix.lower() or ".jpg")
+        key = f"{prefix}/{uuid.uuid4().hex}{suffix}"
         async with self.session.client("s3", region_name=self.region) as s3:
             await s3.put_object(
                 Bucket=self.bucket,
                 Key=key,
                 Body=body,
-                ContentType=file.content_type or "image/jpeg",
+                ContentType=content_type,
             )
         logger.info("S3 upload complete: s3://%s/%s", self.bucket, key)
         return self.get_public_url(key)

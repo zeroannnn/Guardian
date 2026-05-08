@@ -40,10 +40,21 @@ class DinoEncoder:
                 local_files_only=local_files_only,
             )
         except OSError as exc:
-            raise RuntimeError(
-                f"Failed to load DINO model `{model_name}`. Download it once with "
-                "network access, or point dino.inference.model to a local cached model directory."
-            ) from exc
+            fallback_dir = self._local_snapshot_dir(model_name)
+            if fallback_dir is not None:
+                self.processor = AutoImageProcessor.from_pretrained(
+                    str(fallback_dir),
+                    local_files_only=True,
+                )
+                self.model = AutoModel.from_pretrained(
+                    str(fallback_dir),
+                    local_files_only=True,
+                )
+            else:
+                raise RuntimeError(
+                    f"Failed to load DINO model `{model_name}`. Download it once with "
+                    "network access, or point dino.inference.model to a local cached model directory."
+                ) from exc
 
         if weights_path:
             weights = Path(weights_path)
@@ -55,6 +66,26 @@ class DinoEncoder:
 
         self.model.to(device)
         self.model.eval()
+
+    @staticmethod
+    def _local_snapshot_dir(model_name: str) -> Path | None:
+        model_path = Path(model_name)
+        if model_path.exists():
+            return model_path
+
+        repo_dir = Path.home() / ".cache" / "huggingface" / "hub" / f"models--{model_name.replace('/', '--')}"
+        refs_main = repo_dir / "refs" / "main"
+        if refs_main.exists():
+            snapshot = (repo_dir / "snapshots" / refs_main.read_text(encoding="utf-8").strip())
+            if snapshot.exists():
+                return snapshot
+
+        snapshots_dir = repo_dir / "snapshots"
+        if snapshots_dir.exists():
+            candidates = sorted((path for path in snapshots_dir.iterdir() if path.is_dir()), reverse=True)
+            if candidates:
+                return candidates[0]
+        return None
 
     def _load_image(self, image: str | Image.Image) -> Image.Image:
         if isinstance(image, str):

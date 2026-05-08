@@ -87,6 +87,8 @@ def _public_url_for(bucket: str, key: str) -> str:
     unless that bucket is public, which is the caller's problem).
     """
     settings = get_settings()
+    if bucket == "local":
+        return key
     if bucket == settings.s3_bucket_name:
         return storage.get_public_url(key)
     return f"https://{bucket}.s3.{settings.aws_region}.amazonaws.com/{key.lstrip('/')}"

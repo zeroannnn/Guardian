@@ -16,6 +16,7 @@ from app.config import get_settings
 from app.database import Base, engine, get_db
 from app.mqtt_publisher import publish_capture
 from app.notifications import notify_umbrella_removed
+from app.preview_images import save_annotated_preview
 from app.s3_scene_ingest import process_new_s3_frames, process_s3_object
 from app.scene_pipeline import reset_scene_state
 from app.storage import storage
@@ -24,6 +25,7 @@ from app.vision_adapter import (
     VisionServiceError,
     identify_pi_scene,
     register_phone_photo,
+    resolve_image_path,
 )
 
 
@@ -211,6 +213,40 @@ def sync_pi_evidence(umbrella: models.Umbrella, scene_crop_url: str | None, zone
     umbrella.evidence_sources = sources
 
 
+def _save_owner_detection_preview(owner_photo_url: str, detection: dict | None) -> str | None:
+    if not detection or not detection.get("found") or not detection.get("bbox"):
+        return None
+    image_path = resolve_image_path(owner_photo_url)
+    return save_annotated_preview(
+        image_path,
+        [list(detection["bbox"])],
+        prefix="owner_box",
+        labels=["owner umbrella"],
+    )
+
+
+def _save_scene_detection_preview(scene_url: str, matches: list[dict]) -> str | None:
+    if not matches:
+        return None
+    image_path = resolve_image_path(scene_url)
+    boxes: list[list[float]] = []
+    labels: list[str] = []
+    for index, match in enumerate(matches):
+        bbox = match.get("bbox")
+        if not bbox:
+            continue
+        boxes.append([float(v) for v in bbox])
+        best_id = match.get("best_match_id")
+        score = float(match.get("best_match_score") or 0.0)
+        labels.append(f"{index + 1}: {score:.2f}" if best_id else f"{index + 1}: scene")
+    return save_annotated_preview(
+        image_path,
+        boxes,
+        prefix="scene_box",
+        labels=labels,
+    )
+
+
 def count(db: Session, stmt) -> int:
     return int(db.scalar(stmt) or 0)
 
@@ -375,6 +411,19 @@ def register_umbrella(session_id: str, db: Session = Depends(get_db)) -> dict:
         "model_version": register_result.get("model_version"),
         "used_fallback": register_result.get("used_fallback", False),
     }
+    owner_annotated_url = _save_owner_detection_preview(
+        session.phone_photo_url,
+        register_result.get("detection"),
+    )
+    if owner_annotated_url:
+        umbrella.metadata_json = {
+            "owner_annotated_url": owner_annotated_url,
+            "registration_latency_ms": register_result.get("latency_ms"),
+        }
+    else:
+        umbrella.metadata_json = {
+            "registration_latency_ms": register_result.get("latency_ms"),
+        }
 
     session.status = "waiting_for_pi_detection"
     session.linked_umbrella_id = umbrella.id
@@ -528,6 +577,14 @@ async def post_pi_event(
                         image_url, gallery, gallery_features=gallery_features,
                     )
                     md = dict(umbrella.metadata_json or {})
+                    scene_annotated_url = _save_scene_detection_preview(
+                        image_url,
+                        ident.get("matches") or [],
+                    )
+                    if scene_annotated_url:
+                        md["scene_annotated_url"] = scene_annotated_url
+                        event.metadata_json = dict(event.metadata_json or {})
+                        event.metadata_json["annotated_image_url"] = scene_annotated_url
                     md["similarity"] = ident["best_match_score"]
                     md["is_match"] = ident["is_match"]
                     md["secondary_score"] = ident.get("secondary_score", 0.0)
@@ -616,6 +673,20 @@ def process_scene_s3(request: schemas.SceneS3ProcessRequest, db: Session = Depen
         db,
         bucket=request.bucket,
         key=request.key,
+        camera_id=request.camera_id,
+        zone=request.zone,
+        last_modified=timestamp,
+    )
+
+
+@app.post("/api/scene/process-local")
+def process_scene_local(request: schemas.SceneLocalProcessRequest, db: Session = Depends(get_db)) -> dict:
+    """Local dev path: process a frame already visible on the backend filesystem."""
+    timestamp = parse_timestamp(request.timestamp) if request.timestamp else None
+    return process_s3_object(
+        db,
+        bucket="local",
+        key=request.image_path,
         camera_id=request.camera_id,
         zone=request.zone,
         last_modified=timestamp,

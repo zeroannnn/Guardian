@@ -37,7 +37,7 @@ class VisionNoDetection(VisionServiceError):
     """
 
 
-def _resolve_image_path(public_url: str) -> str:
+def resolve_image_path(public_url: str) -> str:
     """Translate a backend public URL into a local filesystem path readable by vision/service.
 
     Vision service's ``image_path`` is a filesystem path. Three cases:
@@ -122,7 +122,7 @@ def register_phone_photo(owner_photo_url: str) -> dict[str, Any]:
     Raises ``VisionNoDetection`` on 422 (user retakes photo);
     ``VisionServiceError`` on any other failure (service unreachable etc.).
     """
-    image_path = _resolve_image_path(owner_photo_url)
+    image_path = resolve_image_path(owner_photo_url)
     try:
         resp = httpx.post(
             f"{settings.vision_service_url}/vision/register",
@@ -165,7 +165,7 @@ def identify_pi_scene(
         {is_match, best_match_score, best_match_id, secondary_score,
          num_detected, matches, raw}
     """
-    image_path = _resolve_image_path(scene_crop_url)
+    image_path = resolve_image_path(scene_crop_url)
     payload: dict[str, Any] = {
         "image_path": image_path,
         "gallery": gallery,

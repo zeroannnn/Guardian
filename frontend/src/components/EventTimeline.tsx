@@ -28,11 +28,13 @@ export default function EventTimeline({ events }: Props) {
               <StatusBadge status={event.event_type} tone={event.event_type === 'object_removed' ? 'danger' : 'neutral'} />
             </div>
             {event.umbrella_id ? <p className="mono">umbrella_id: {event.umbrella_id}</p> : <p className="muted">Passive event</p>}
-            {event.image_url ? <ImagePreview src={event.image_url} label="Event image" /> : null}
+            <ImagePreview
+              src={(event.metadata?.annotated_image_url as string | undefined) ?? event.image_url}
+              label={(event.metadata?.annotated_image_url as string | undefined) ? 'Event image with boxes' : 'Event image'}
+            />
           </div>
         </article>
       ))}
     </div>
   );
 }
-

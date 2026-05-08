@@ -1,7 +1,6 @@
 import { ChangeEvent, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, ApiError, assetUrl } from '../api';
-import StatusBadge from '../components/StatusBadge';
 
 type Step = 'identity' | 'photo' | 'register' | 'done';
 
@@ -178,7 +177,6 @@ export default function CheckInPage() {
 
         {step === 'register' || step === 'done' ? (
           <>
-            <StatusBadge status="Enhanced protection: phone + Pi multi-modal" tone="enhanced" />
             <button className="primary-button" onClick={register} disabled={busy || step === 'done'}>
               {step === 'done' ? 'Registered' : 'Register umbrella'}
             </button>
