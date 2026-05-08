@@ -1513,7 +1513,14 @@ echo "guardianrack single-vm bootstrap starting at $(date -Iseconds)"
 
 # --- 1. system packages -----------------------------------------------------
 dnf update -y
-dnf install -y python3.12 python3.12-pip awscli tar gzip nginx
+# Core: python3.12 + nginx + tar.
+# OpenCV runtime: opencv-python (transitive via ultralytics) needs mesa-libGL
+# + libxcb at *load time* even on a headless box — without them every import
+# of cv2 / ultralytics raises "libxcb.so.1: cannot open shared object file".
+# The alternative would be opencv-python-headless in vision/requirements.txt
+# but ultralytics already pulled in the GUI build.
+dnf install -y python3.12 python3.12-pip awscli tar gzip nginx \
+               mesa-libGL libxcb libglvnd-glx libgomp
 
 # Node.js 20 from NodeSource
 curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
@@ -1653,9 +1660,38 @@ server {{
 }}
 NGINX
 
-# AL2023's default nginx.conf already includes /etc/nginx/conf.d/*.conf, but
-# it ships an inline default server block on :80 — drop it or it wins.
-sed -i '/server {{/,/^\\}}/d' /etc/nginx/nginx.conf || true
+# AL2023 ships an inline server block on :80 inside the http section. Two
+# default_server directives = duplicate-listen emerg, nginx refuses to start.
+# Replace the whole nginx.conf with a clean version that only includes
+# conf.d/ — our guardianrack.conf carries the real server block. Tried
+# sed-out approach first, but over-matches and eats the http closing brace.
+cat > /etc/nginx/nginx.conf <<'NGINXMAIN'
+user nginx;
+worker_processes auto;
+error_log /var/log/nginx/error.log notice;
+pid /run/nginx.pid;
+
+include /usr/share/nginx/modules/*.conf;
+
+events {{
+    worker_connections 1024;
+}}
+
+http {{
+    log_format  main  '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"';
+    access_log  /var/log/nginx/access.log  main;
+
+    sendfile            on;
+    tcp_nopush          on;
+    keepalive_timeout   65;
+    types_hash_max_size 4096;
+
+    include             /etc/nginx/mime.types;
+    default_type        application/octet-stream;
+
+    include /etc/nginx/conf.d/*.conf;
+}}
+NGINXMAIN
 
 systemctl enable --now nginx
 nginx -t && systemctl reload nginx
