@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 
 from app import models
 from app.config import get_settings
+from app.notifications import notify_umbrella_removed
 from app.vision_adapter import VisionServiceError, identify_pi_scene
 
 
@@ -139,13 +140,16 @@ def _record_event(
     image_url: str | None,
     frame_number: int,
     track: dict[str, Any],
-) -> None:
+) -> bool:
+    """Insert a PiEvent for this track. Returns True if newly inserted, False
+    if the deterministic event_id already exists (re-processed frame).
+    """
     event_id = _scene_event_id(s3_uri, camera_id, frame_number, int(track["track_id"]), event_type)
     # Idempotency: skip if this exact (frame, track, type) was already
     # recorded. Keeps re-processing safe even before SceneFrameIngest catches it.
     existing = db.scalar(select(models.PiEvent).where(models.PiEvent.event_id == event_id))
     if existing:
-        return
+        return False
 
     db.add(
         models.PiEvent(
@@ -167,6 +171,7 @@ def _record_event(
             },
         )
     )
+    return True
 
 
 def _update_visible_umbrella(
@@ -377,6 +382,12 @@ def process_scene_frame(
             db, track.get("matched_umbrella_id"), zone, image_url, frame_time, track
         )
 
+    # Owners to notify after a successful commit. We only fire SNS for events
+    # that were actually inserted (deterministic event_id de-dupes re-deliveries),
+    # and only when the disappearing track had been matched to a registered
+    # umbrella — otherwise we'd have nobody to alert.
+    notify_after_commit: list[str] = []
+
     for track in removed:
         umbrella = (
             db.get(models.Umbrella, track["matched_umbrella_id"])
@@ -384,7 +395,7 @@ def process_scene_frame(
             else None
         )
         track["session_id"] = umbrella.session_id if umbrella else None
-        _record_event(
+        inserted = _record_event(
             db,
             s3_uri=s3_uri,
             camera_id=camera_id,
@@ -396,6 +407,8 @@ def process_scene_frame(
             track=track,
         )
         _update_removed_umbrella(db, track.get("matched_umbrella_id"), frame_time)
+        if inserted and track.get("matched_umbrella_id"):
+            notify_after_commit.append(track["matched_umbrella_id"])
 
     # Refresh last-seen on persisted tracks (matched but not removed).
     for track in next_tracks:
@@ -422,6 +435,14 @@ def process_scene_frame(
         # Concurrent re-delivery of the same frame may race on PiEvent.event_id.
         # The deterministic event_id makes the re-insert collide; treat as no-op.
         db.rollback()
+        notify_after_commit = []  # Don't alert on a transaction that didn't land.
+
+    # Fire SNS *after* a clean commit, never before. Pulls fresh umbrella
+    # state so the alert reflects removed_time / last_seen_time we just set.
+    for umbrella_id in notify_after_commit:
+        umbrella = db.get(models.Umbrella, umbrella_id)
+        if umbrella:
+            notify_umbrella_removed(db, umbrella)
 
     active_visible = [track for track in next_tracks if int(track.get("missing_count", 0)) == 0]
     return {
