@@ -83,6 +83,11 @@ def load_env() -> dict[str, str]:
         "VISION_TUNNEL_HOSTNAME", "VISION_MATCH_THRESHOLD",
         "WEB_BUCKET", "CLOUDFRONT_COMMENT",
         "PREWARM_RULE_NAME", "PREWARM_SCHEDULE",
+        # Vision EC2 (AWS-only redesign 2026-05-07)
+        "VISION_INSTANCE_ID", "VISION_INSTANCE_NAME", "VISION_INSTANCE_TYPE",
+        "VISION_SG_NAME", "VISION_KEY_PAIR_NAME",
+        "VISION_REPO_REF", "VISION_REPO_URL", "VISION_API_KEY",
+        "VISION_IDLE_STOP_RULE_NAME", "VISION_IDLE_CPU_PCT", "VISION_IDLE_MINUTES",
     ):
         if os.environ.get(k):
             env[k] = os.environ[k]
@@ -631,13 +636,24 @@ def build_and_push_backend_image(env: dict[str, str]) -> str:
 
 def _backend_lambda_env(env: dict[str, str]) -> dict[str, str]:
     """Env vars for the FastAPI backend Lambda."""
+    # Prefer the freshly-allocated vision EC2 EIP, then any tunnel hostname
+    # left over from the legacy hybrid plan. Empty when neither is set yet.
+    vision_url = ""
+    if env.get("VISION_PUBLIC_IP"):
+        vision_url = f"http://{env['VISION_PUBLIC_IP']}:8001"
+    elif env.get("VISION_TUNNEL_HOSTNAME"):
+        vision_url = env["VISION_TUNNEL_HOSTNAME"]
+
+    cf_domain = env.get("CLOUDFRONT_DOMAIN", "")
+    cors_origins = env.get("CORS_ORIGINS", "") or (f"https://{cf_domain}" if cf_domain else "")
+
     out = {
         "DATABASE_URL": env.get("DATABASE_URL", ""),
         "USE_AWS": "true",
         "AWS_S3_BUCKET": env.get("S3_BUCKET", ""),
-        "CLOUDFRONT_DOMAIN": env.get("CLOUDFRONT_DOMAIN", ""),
-        "VISION_SERVICE_URL": env.get("VISION_TUNNEL_HOSTNAME", ""),
-        "CORS_ORIGINS": env.get("CORS_ORIGINS", ""),
+        "CLOUDFRONT_DOMAIN": cf_domain,
+        "VISION_SERVICE_URL": vision_url,
+        "CORS_ORIGINS": cors_origins,
         "SNS_ALERT_TOPIC_ARN": env.get("SNS_ALERT_TOPIC_ARN", ""),
         "IOT_TOPIC_PREFIX": env.get("IOT_TOPIC_PREFIX", "guardianrack"),
         "UPLOAD_DIR": "/tmp/uploads",
@@ -647,6 +663,8 @@ def _backend_lambda_env(env: dict[str, str]) -> dict[str, str]:
         out["VISION_MATCH_THRESHOLD"] = env["VISION_MATCH_THRESHOLD"]
     if env.get("BACKEND_API_KEY"):
         out["BACKEND_API_KEY"] = env["BACKEND_API_KEY"]
+    if env.get("VISION_API_KEY"):
+        out["VISION_API_KEY"] = env["VISION_API_KEY"]
     # Strip empty values: Lambda rejects empty strings on some keys.
     return {k: v for k, v in out.items() if v}
 
@@ -961,6 +979,371 @@ def frontend_sync(env: dict[str, str]) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Vision EC2 (AWS-only redesign — replaces the Cloudflare Tunnel + Mac mini path)
+# ---------------------------------------------------------------------------
+#
+# t3.xlarge in default VPC, public Elastic IP, security group allows :8001
+# from anywhere with X-API-Key auth on the vision service. EventBridge alarm
+# stops the instance when CPUUtilization < threshold for N minutes (saves
+# lab credit between demos). YOLO weights uploaded to S3 once via
+# `--upload-vision-weights`; user-data downloads them on first boot.
+
+
+VISION_WEIGHTS_S3_PREFIX = "vision-weights"
+VISION_LOCAL_WEIGHTS = (
+    "vision/artifacts/yolo11s-kaggle-latest/best.pt"
+)
+
+
+def _latest_al2023_ami(region: str) -> str:
+    """Resolve the most recent x86_64 Amazon Linux 2023 AMI via SSM public parameters."""
+    ssm = boto3.client("ssm", region_name=region)
+    param = ssm.get_parameter(Name="/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64")
+    return param["Parameter"]["Value"]
+
+
+def _ensure_vision_security_group(env: dict[str, str]) -> str:
+    region = env["AWS_REGION"]
+    sg_name = env.get("VISION_SG_NAME", "guardianrack-vision-sg")
+    ec2 = boto3.client("ec2", region_name=region)
+    vpcs = ec2.describe_vpcs(Filters=[{"Name": "isDefault", "Values": ["true"]}])["Vpcs"]
+    if not vpcs:
+        raise SystemExit("voclabs default VPC not found; cannot place vision EC2")
+    vpc_id = vpcs[0]["VpcId"]
+
+    existing = ec2.describe_security_groups(
+        Filters=[
+            {"Name": "vpc-id", "Values": [vpc_id]},
+            {"Name": "group-name", "Values": [sg_name]},
+        ]
+    )["SecurityGroups"]
+    if existing:
+        sg_id = existing[0]["GroupId"]
+        log.info("vision SG %s already exists: %s", sg_name, sg_id)
+    else:
+        log.info("creating vision SG %s in vpc %s", sg_name, vpc_id)
+        sg_id = ec2.create_security_group(
+            GroupName=sg_name,
+            Description="GuardianRack vision EC2 :8001 ingress (X-API-Key gated) + SSH",
+            VpcId=vpc_id,
+        )["GroupId"]
+
+    for rule in (
+        {"FromPort": 8001, "ToPort": 8001, "Description": "vision FastAPI :8001"},
+        {"FromPort": 22, "ToPort": 22, "Description": "ssh for debug"},
+    ):
+        try:
+            ec2.authorize_security_group_ingress(
+                GroupId=sg_id,
+                IpPermissions=[{
+                    "IpProtocol": "tcp",
+                    "FromPort": rule["FromPort"],
+                    "ToPort": rule["ToPort"],
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0", "Description": rule["Description"]}],
+                }],
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "InvalidPermission.Duplicate":
+                raise
+    return sg_id
+
+
+def upload_vision_weights(env: dict[str, str]) -> str:
+    """Upload local YOLO best.pt to s3://<event-bucket>/vision-weights/best.pt for EC2 to fetch."""
+    project_root = HERE.parent
+    weights_path = project_root / VISION_LOCAL_WEIGHTS
+    if not weights_path.exists():
+        raise SystemExit(
+            f"YOLO weights not found at {weights_path}. "
+            "Train them or download from Kaggle artifact first."
+        )
+    bucket = env["S3_BUCKET"]
+    key = f"{VISION_WEIGHTS_S3_PREFIX}/best.pt"
+    s3 = boto3.client("s3", region_name=env["AWS_REGION"])
+    log.info("uploading %s -> s3://%s/%s", weights_path.name, bucket, key)
+    s3.upload_file(str(weights_path), bucket, key)
+    return f"s3://{bucket}/{key}"
+
+
+def _vision_user_data(env: dict[str, str]) -> str:
+    """Cloud-init / shell script that runs once on first instance boot.
+
+    Sets up Python 3.12, clones the repo, installs vision/requirements.txt,
+    downloads YOLO weights from S3, registers a systemd unit that auto-starts
+    the vision uvicorn on boot. Subsequent stop/start cycles skip all of this
+    because the systemd unit is already enabled.
+    """
+    api_key = env.get("VISION_API_KEY", "").strip()
+    bucket = env["S3_BUCKET"]
+    repo_url = env.get("VISION_REPO_URL", "https://github.com/gttthuang/Guardian-Rack.git")
+    repo_ref = env.get("VISION_REPO_REF", "dev/aws-deploy")
+    weights_key = f"{VISION_WEIGHTS_S3_PREFIX}/best.pt"
+    weights_dest = "/opt/Guardian-Rack/vision/artifacts/yolo11s-kaggle-latest/best.pt"
+    return f"""#!/bin/bash
+set -euxo pipefail
+
+# Run as root via cloud-init.
+exec > /var/log/guardianrack-bootstrap.log 2>&1
+
+dnf update -y
+dnf install -y git python3.12 python3.12-pip awscli tar gzip
+
+# Repo
+cd /opt
+if [ ! -d Guardian-Rack ]; then
+  git clone --depth 1 --branch {repo_ref} {repo_url} Guardian-Rack
+fi
+cd Guardian-Rack
+
+# venv + deps
+python3.12 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r vision/requirements.txt
+
+# YOLO weights (private S3, fetched via instance role)
+mkdir -p vision/artifacts/yolo11s-kaggle-latest
+aws s3 cp s3://{bucket}/{weights_key} {weights_dest}
+
+# Pre-warm DINOv2 + CLIP weights into the HF/torch cache so first request is fast.
+PYTHONPATH=. .venv/bin/python - <<'PYEOF'
+from vision.pipeline import UmbrellaPipeline
+pipe = UmbrellaPipeline()
+print("pipeline loaded:", pipe.model_version)
+PYEOF
+
+# systemd unit for vision/service.py
+cat > /etc/systemd/system/guardianrack-vision.service <<'UNIT'
+[Unit]
+Description=GuardianRack Vision Service
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/Guardian-Rack
+Environment=PYTHONPATH=/opt/Guardian-Rack
+Environment=VISION_API_KEY={api_key}
+ExecStart=/opt/Guardian-Rack/.venv/bin/uvicorn vision.service:app --host 0.0.0.0 --port 8001
+Restart=on-failure
+RestartSec=10
+User=root
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now guardianrack-vision
+
+echo "guardianrack-vision bootstrap complete at $(date -Iseconds)"
+"""
+
+
+def _find_lab_instance_profile(env: dict[str, str]) -> str:
+    """voclabs ships a `LabInstanceProfile` that wraps LabRole — use it for the EC2 instance role."""
+    region = env["AWS_REGION"]
+    iam = boto3.client("iam", region_name=region)
+    name = env.get("VISION_INSTANCE_PROFILE", "LabInstanceProfile")
+    try:
+        iam.get_instance_profile(InstanceProfileName=name)
+        log.info("found instance profile: %s", name)
+        return name
+    except ClientError as exc:
+        log.warning(
+            "instance profile %s not found (%s). Falling back to launching without one — "
+            "S3 weights download will fail; either create the profile manually or re-run "
+            "after voclabs restores the default profile.",
+            name, exc.response.get("Error", {}).get("Code"),
+        )
+        return ""
+
+
+def ensure_vision_ec2(env: dict[str, str]) -> str:
+    """Create or reuse the vision EC2 instance, return its public IP (Elastic IP if allocated)."""
+    region = env["AWS_REGION"]
+    name_tag = env.get("VISION_INSTANCE_NAME", "guardianrack-vision")
+    instance_type = env.get("VISION_INSTANCE_TYPE", "t3.xlarge")
+    ec2 = boto3.client("ec2", region_name=region)
+
+    # If we already have an instance with this name tag (running OR stopped), reuse it.
+    existing = ec2.describe_instances(
+        Filters=[
+            {"Name": "tag:Name", "Values": [name_tag]},
+            {"Name": "instance-state-name", "Values": ["pending", "running", "stopped", "stopping"]},
+        ]
+    )
+    instance_id = None
+    for res in existing["Reservations"]:
+        for inst in res["Instances"]:
+            instance_id = inst["InstanceId"]
+            log.info("vision EC2 %s already exists: %s (state=%s)", name_tag, instance_id, inst["State"]["Name"])
+            break
+        if instance_id:
+            break
+
+    sg_id = _ensure_vision_security_group(env)
+    profile_name = _find_lab_instance_profile(env)
+
+    if not instance_id:
+        ami = _latest_al2023_ami(region)
+        log.info("launching vision EC2 (type=%s, AMI=%s)", instance_type, ami)
+        run_args: dict = {
+            "ImageId": ami,
+            "InstanceType": instance_type,
+            "MinCount": 1, "MaxCount": 1,
+            "SecurityGroupIds": [sg_id],
+            "UserData": _vision_user_data(env),
+            "BlockDeviceMappings": [{
+                "DeviceName": "/dev/xvda",
+                "Ebs": {
+                    "VolumeSize": 30,
+                    "VolumeType": "gp3",
+                    "DeleteOnTermination": True,
+                    "Encrypted": True,
+                },
+            }],
+            "TagSpecifications": [
+                {"ResourceType": "instance", "Tags": [
+                    {"Key": "Name", "Value": name_tag},
+                    {"Key": "Project", "Value": "GuardianRack"},
+                ]},
+                {"ResourceType": "volume", "Tags": [
+                    {"Key": "Name", "Value": f"{name_tag}-root"},
+                    {"Key": "Project", "Value": "GuardianRack"},
+                ]},
+            ],
+            "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled"},
+            "CreditSpecification": {"CpuCredits": "unlimited"},
+        }
+        if env.get("VISION_KEY_PAIR_NAME"):
+            run_args["KeyName"] = env["VISION_KEY_PAIR_NAME"]
+        if profile_name:
+            run_args["IamInstanceProfile"] = {"Name": profile_name}
+        instance_id = ec2.run_instances(**run_args)["Instances"][0]["InstanceId"]
+        log.info("waiting for instance %s to become running", instance_id)
+        ec2.get_waiter("instance_running").wait(InstanceIds=[instance_id])
+
+    env["VISION_INSTANCE_ID"] = instance_id
+    public_ip = _ensure_vision_eip(env, instance_id)
+    log.warning(
+        "vision EC2 first-boot user-data is now running asynchronously — model + dependency "
+        "install takes 5-10 min on first launch. Tail /var/log/guardianrack-bootstrap.log via "
+        "Session Manager. Subsequent stop/start cycles are ~30s with the same EBS volume.",
+    )
+    return public_ip
+
+
+def _ensure_vision_eip(env: dict[str, str], instance_id: str) -> str:
+    """Allocate (or reuse) an Elastic IP and associate with the instance for stable DNS-free addressing."""
+    region = env["AWS_REGION"]
+    ec2 = boto3.client("ec2", region_name=region)
+    name_tag = env.get("VISION_INSTANCE_NAME", "guardianrack-vision")
+
+    addrs = ec2.describe_addresses(Filters=[{"Name": "tag:Name", "Values": [name_tag]}])["Addresses"]
+    if addrs:
+        addr = addrs[0]
+        log.info("reusing Elastic IP %s (alloc=%s)", addr["PublicIp"], addr["AllocationId"])
+        if addr.get("InstanceId") != instance_id:
+            ec2.associate_address(AllocationId=addr["AllocationId"], InstanceId=instance_id)
+            log.info("associated EIP with %s", instance_id)
+        env["VISION_PUBLIC_IP"] = addr["PublicIp"]
+        env["VISION_EIP_ALLOC"] = addr["AllocationId"]
+        return addr["PublicIp"]
+
+    log.info("allocating Elastic IP")
+    alloc = ec2.allocate_address(
+        Domain="vpc",
+        TagSpecifications=[{"ResourceType": "elastic-ip", "Tags": [
+            {"Key": "Name", "Value": name_tag},
+            {"Key": "Project", "Value": "GuardianRack"},
+        ]}],
+    )
+    ec2.associate_address(AllocationId=alloc["AllocationId"], InstanceId=instance_id)
+    env["VISION_PUBLIC_IP"] = alloc["PublicIp"]
+    env["VISION_EIP_ALLOC"] = alloc["AllocationId"]
+    log.info("EIP %s associated with %s", alloc["PublicIp"], instance_id)
+    return alloc["PublicIp"]
+
+
+def ensure_vision_idle_stop_alarm(env: dict[str, str]) -> None:
+    """CloudWatch alarm: stop the vision EC2 when CPU < threshold for N minutes."""
+    region = env["AWS_REGION"]
+    instance_id = env.get("VISION_INSTANCE_ID")
+    if not instance_id:
+        log.warning("VISION_INSTANCE_ID missing; skipping idle-stop alarm")
+        return
+    name = env.get("VISION_IDLE_STOP_RULE_NAME", f"guardianrack-vision-idle-stop-{instance_id}")
+    threshold = float(env.get("VISION_IDLE_CPU_PCT", "5"))
+    minutes = int(env.get("VISION_IDLE_MINUTES", "60"))
+    cw = boto3.client("cloudwatch", region_name=region)
+    log.info(
+        "ensuring CloudWatch alarm: stop instance %s when CPU < %s%% for %s min",
+        instance_id, threshold, minutes,
+    )
+    cw.put_metric_alarm(
+        AlarmName=name,
+        AlarmDescription="Auto-stop GuardianRack vision EC2 when CPU is idle (saves lab credit).",
+        ActionsEnabled=True,
+        MetricName="CPUUtilization",
+        Namespace="AWS/EC2",
+        Statistic="Average",
+        Dimensions=[{"Name": "InstanceId", "Value": instance_id}],
+        Period=300,
+        EvaluationPeriods=max(1, minutes // 5),
+        Threshold=threshold,
+        ComparisonOperator="LessThanThreshold",
+        TreatMissingData="notBreaching",
+        AlarmActions=[f"arn:aws:automate:{region}:ec2:stop"],
+    )
+
+
+def start_vision(env: dict[str, str]) -> str:
+    """Start the vision EC2 instance and wait until it's reachable on :8001."""
+    region = env["AWS_REGION"]
+    name_tag = env.get("VISION_INSTANCE_NAME", "guardianrack-vision")
+    ec2 = boto3.client("ec2", region_name=region)
+    instances = ec2.describe_instances(
+        Filters=[{"Name": "tag:Name", "Values": [name_tag]}],
+    )
+    instance_id = None
+    for res in instances["Reservations"]:
+        for inst in res["Instances"]:
+            instance_id = inst["InstanceId"]
+            break
+        if instance_id:
+            break
+    if not instance_id:
+        raise SystemExit(f"no instance with tag Name={name_tag} found; run --step vision-ec2 first")
+
+    log.info("starting %s", instance_id)
+    ec2.start_instances(InstanceIds=[instance_id])
+    ec2.get_waiter("instance_running").wait(InstanceIds=[instance_id])
+    public_ip = _ensure_vision_eip(env, instance_id)
+    log.info("vision EC2 running at %s. Service may take ~30-60s for systemd unit + uvicorn to be ready.", public_ip)
+    return public_ip
+
+
+def stop_vision(env: dict[str, str]) -> None:
+    """Stop the vision EC2 instance (Elastic IP stays allocated, EBS preserved)."""
+    region = env["AWS_REGION"]
+    name_tag = env.get("VISION_INSTANCE_NAME", "guardianrack-vision")
+    ec2 = boto3.client("ec2", region_name=region)
+    instances = ec2.describe_instances(
+        Filters=[{"Name": "tag:Name", "Values": [name_tag]}],
+    )
+    instance_ids = [
+        inst["InstanceId"]
+        for res in instances["Reservations"]
+        for inst in res["Instances"]
+        if inst["State"]["Name"] in {"pending", "running"}
+    ]
+    if not instance_ids:
+        log.info("no running vision EC2 instance with tag %s; nothing to stop", name_tag)
+        return
+    log.info("stopping %s", instance_ids)
+    ec2.stop_instances(InstanceIds=instance_ids)
+
+
 def ensure_sns_alert_topic(env: dict[str, str]) -> str | None:
     """Create the alert topic + subscribe configured emails. voclabs allows SNS."""
     name = env.get("SNS_ALERT_TOPIC_NAME", "").strip()
@@ -1020,13 +1403,26 @@ def deploy_all(env: dict[str, str]) -> None:
     ensure_sns_alert_topic(env)
     verify_ses(env)  # best-effort; voclabs blocks SES but kept for non-lab accounts
 
-    # New AWS deployment stack (RDS, backend Lambda, SPA, CloudFront, prewarm).
+    # New AWS deployment stack (RDS, vision EC2, backend Lambda, SPA, CloudFront, prewarm).
     if env.get("RDS_MASTER_PASSWORD"):
         ensure_rds(env)
     else:
         log.info("RDS_MASTER_PASSWORD not set; skipping RDS provisioning")
     ensure_web_bucket(env)
     ensure_cloudfront(env)
+
+    # Vision tier (AWS-only redesign): EC2 t3.xlarge + EIP + idle-stop alarm.
+    # Requires VISION_API_KEY and pre-uploaded YOLO weights in S3 (run
+    # `--upload-vision-weights` once before the first deploy).
+    if env.get("VISION_API_KEY"):
+        try:
+            ensure_vision_ec2(env)
+            ensure_vision_idle_stop_alarm(env)
+        except Exception as exc:
+            log.warning("vision EC2 provisioning failed (continuing): %s", exc)
+    else:
+        log.info("VISION_API_KEY not set; skipping vision EC2 provisioning")
+
     if not env.get("BACKEND_IMAGE_URI") and (HERE.parent / "backend" / "Dockerfile.lambda").exists():
         build_and_push_backend_image(env)
     if env.get("DATABASE_URL") and env.get("BACKEND_IMAGE_URI"):
@@ -1075,6 +1471,7 @@ def print_summary(env: dict[str, str]) -> None:
         "ECR_REPO_URI", "BACKEND_IMAGE_URI",
         "BACKEND_LAMBDA_ARN", "BACKEND_FUNCTION_URL",
         "WEB_BUCKET", "CLOUDFRONT_DISTRIBUTION_ID", "CLOUDFRONT_DOMAIN",
+        "VISION_INSTANCE_ID", "VISION_PUBLIC_IP",
     ):
         v = env.get(k, "(unset)")
         # Hide DATABASE_URL master password
@@ -1092,6 +1489,7 @@ def main() -> int:
             "bucket", "dlq", "lambda", "rules", "sns", "ses",
             "rds", "ecr", "build-backend", "backend-lambda",
             "web-bucket", "cloudfront", "prewarm",
+            "vision-ec2", "vision-idle-alarm",
             "all",
         ],
         default="all",
@@ -1100,6 +1498,9 @@ def main() -> int:
     parser.add_argument("--rebuild-backend-image", action="store_true", help="Force rebuild + push of the backend Lambda image, then update the Lambda")
     parser.add_argument("--frontend-sync", action="store_true", help="npm run build the SPA + sync to S3 + CloudFront invalidate")
     parser.add_argument("--stop-rds", action="store_true", help="Stop the RDS instance to save lab credit between hack sessions")
+    parser.add_argument("--start-vision", action="store_true", help="Start the vision EC2 instance (call before demos to pre-warm)")
+    parser.add_argument("--stop-vision", action="store_true", help="Stop the vision EC2 instance (EBS preserved, EIP retained)")
+    parser.add_argument("--upload-vision-weights", action="store_true", help="Upload local YOLO best.pt to S3 for the EC2 user-data to fetch")
     args = parser.parse_args()
     env = load_env()
     env.setdefault("AWS_REGION", "us-east-1")
@@ -1111,6 +1512,22 @@ def main() -> int:
     if args.stop_rds:
         assert_voclabs(env)
         stop_rds(env)
+        return 0
+
+    if args.upload_vision_weights:
+        assert_voclabs(env)
+        upload_vision_weights(env)
+        return 0
+
+    if args.start_vision:
+        assert_voclabs(env)
+        ip = start_vision(env)
+        print(f"\nvision EC2 running at http://{ip}:8001\n")
+        return 0
+
+    if args.stop_vision:
+        assert_voclabs(env)
+        stop_vision(env)
         return 0
 
     if args.rebuild_backend_image:
@@ -1192,6 +1609,22 @@ def main() -> int:
         )["Configuration"]
         env["BACKEND_LAMBDA_ARN"] = cfg["FunctionArn"]
         ensure_prewarm_rule(env)
+    elif args.step == "vision-ec2":
+        ensure_vision_ec2(env)
+        ensure_vision_idle_stop_alarm(env)
+    elif args.step == "vision-idle-alarm":
+        # Look up instance ID by tag if not in env
+        if not env.get("VISION_INSTANCE_ID"):
+            ec2 = boto3.client("ec2", region_name=env["AWS_REGION"])
+            instances = ec2.describe_instances(
+                Filters=[{"Name": "tag:Name", "Values": [env.get("VISION_INSTANCE_NAME", "guardianrack-vision")]}],
+            )
+            for res in instances["Reservations"]:
+                for inst in res["Instances"]:
+                    if inst["State"]["Name"] not in {"terminated", "shutting-down"}:
+                        env["VISION_INSTANCE_ID"] = inst["InstanceId"]
+                        break
+        ensure_vision_idle_stop_alarm(env)
     print_summary(env)
     return 0
 

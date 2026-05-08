@@ -64,6 +64,20 @@ def _vision_detail(resp: httpx.Response) -> str:
     return resp.text or f"HTTP {resp.status_code}"
 
 
+def _auth_headers() -> dict[str, str]:
+    """X-API-Key header sent to the AWS-hosted vision service when configured.
+
+    Local dev: leave VISION_API_KEY unset — the vision service skips the check.
+    Cloud (EC2): both backend Lambda env and EC2 systemd unit set the same value.
+    """
+    import os
+
+    api_key = os.environ.get("VISION_API_KEY", "").strip()
+    if not api_key:
+        return {}
+    return {"X-API-Key": api_key}
+
+
 def register_phone_photo(owner_photo_url: str) -> dict[str, Any]:
     """POST /vision/register. Returns the body verbatim plus convenience fields.
 
@@ -79,6 +93,7 @@ def register_phone_photo(owner_photo_url: str) -> dict[str, Any]:
         resp = httpx.post(
             f"{settings.vision_service_url}/vision/register",
             json={"image_path": image_path},
+            headers=_auth_headers(),
             timeout=30.0,
         )
     except httpx.HTTPError as exc:
@@ -130,6 +145,7 @@ def identify_pi_scene(
         resp = httpx.post(
             f"{settings.vision_service_url}/vision/identify",
             json=payload,
+            headers=_auth_headers(),
             timeout=30.0,
         )
         resp.raise_for_status()
