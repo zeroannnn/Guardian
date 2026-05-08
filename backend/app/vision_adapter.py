@@ -211,6 +211,7 @@ def identify_pi_scene(
         "best_match_score": raw_top_score,
         "best_match_id": top.get("best_match_id"),
         "secondary_score": float(top.get("secondary_score", 0.0)),
+        "best_variant_label": top.get("best_variant_label"),
         "num_detected": body.get("num_detected", 0),
         "threshold": body.get("threshold"),
         "matches": matches,

@@ -82,6 +82,12 @@ embedding:
   backend: dino # clip | dino
 
 matching:
+  variant_search:
+    enabled: true
+    rotation_degrees: [-30, -20, -10, 10, 20, 30]
+    saturation_delta: [-0.30, -0.15, 0.15, 0.30]
+    translate_x_ratio: [-0.12, -0.06, 0.06, 0.12]
+    translate_y_ratio: [-0.12, -0.06, 0.06, 0.12]
   clip:
     threshold: 0.55
     ambiguity_lo: 0.45

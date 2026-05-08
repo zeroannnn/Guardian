@@ -99,6 +99,7 @@ def _identify_to_response(result: ScanResult, threshold: float) -> IdentifyRespo
                 best_match_id=best_id,
                 best_match_score=round(best_score, 4),
                 secondary_score=round(float(umbrella.secondary_score), 4),
+                best_variant_label=umbrella.best_variant_label,
                 is_match=best_id is not None,
                 all_matches=[
                     MatchOut(id=match_id, score=round(float(score), 4))

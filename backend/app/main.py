@@ -588,6 +588,7 @@ async def post_pi_event(
                     md["similarity"] = ident["best_match_score"]
                     md["is_match"] = ident["is_match"]
                     md["secondary_score"] = ident.get("secondary_score", 0.0)
+                    md["best_variant_label"] = ident.get("best_variant_label")
                     md["vision_num_detected"] = ident["num_detected"]
                     md["vision_threshold"] = ident.get("threshold")
                     umbrella.metadata_json = md

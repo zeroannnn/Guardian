@@ -301,6 +301,7 @@ def process_scene_frame(
                 "matched_umbrella_id": match.get("best_match_id") if match.get("is_match") else None,
                 "matched_score": float(match.get("best_match_score") or 0.0),
                 "secondary_score": float(match.get("secondary_score") or 0.0),
+                "best_variant_label": match.get("best_variant_label"),
                 "session_id": None,
                 "frames_seen": 1,
                 "missing_count": 0,

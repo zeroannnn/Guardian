@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageEnhance
 
 from vision.config import get_config
 
@@ -24,6 +24,82 @@ def encode_with_tta(embedder, crop: Image.Image) -> list[float]:
     if norm > 0:
         avg = avg / norm
     return avg.astype(np.float32).tolist()
+
+
+def _normalize_embedding(embedding: list[float] | np.ndarray) -> np.ndarray:
+    vector = np.asarray(embedding, dtype=np.float32)
+    norm = float(np.linalg.norm(vector))
+    if norm > 0:
+        vector = vector / norm
+    return vector
+
+
+def _clamp_ratio(value: float) -> float:
+    return max(-0.45, min(0.45, float(value)))
+
+
+def _translate_variant(image: Image.Image, x_ratio: float = 0.0, y_ratio: float = 0.0) -> Image.Image:
+    width, height = image.size
+    x_shift = int(round(width * _clamp_ratio(x_ratio)))
+    y_shift = int(round(height * _clamp_ratio(y_ratio)))
+    if x_shift == 0 and y_shift == 0:
+        return image.copy()
+    return image.transform(
+        image.size,
+        Image.AFFINE,
+        (1, 0, -x_shift, 0, 1, -y_shift),
+        resample=Image.BICUBIC,
+        fillcolor="white",
+    )
+
+
+def _unique_variants(variants: list[tuple[str, Image.Image]]) -> list[tuple[str, Image.Image]]:
+    seen: set[str] = set()
+    unique: list[tuple[str, Image.Image]] = []
+    for label, image in variants:
+        if label in seen:
+            continue
+        seen.add(label)
+        unique.append((label, image))
+    return unique
+
+
+def similarity_variants(image: Image.Image) -> list[tuple[str, Image.Image]]:
+    config = get_config("matching", "variant_search", default={}) or {}
+    if not bool(config.get("enabled", False)):
+        return [("identity", image.copy())]
+
+    variants: list[tuple[str, Image.Image]] = [("identity", image.copy())]
+
+    for value in config.get("rotation_degrees", []):
+        angle = float(value)
+        variants.append((f"rot_{angle:+.0f}", image.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor="white")))
+
+    for value in config.get("saturation_delta", []):
+        delta = float(value)
+        factor = max(0.0, 1.0 + delta)
+        variants.append((f"sat_{delta:+.2f}", ImageEnhance.Color(image).enhance(factor)))
+
+    for value in config.get("translate_x_ratio", []):
+        ratio = float(value)
+        variants.append((f"tx_{ratio:+.2f}", _translate_variant(image, x_ratio=ratio)))
+
+    for value in config.get("translate_y_ratio", []):
+        ratio = float(value)
+        variants.append((f"ty_{ratio:+.2f}", _translate_variant(image, y_ratio=ratio)))
+
+    return _unique_variants(variants)
+
+
+def variant_embeddings(embedder, crop: Image.Image) -> list[tuple[str, list[float], list[float]]]:
+    variants = similarity_variants(crop)
+    images = [variant for _, variant in variants]
+    encoded = embedder.encode_batch(images)
+    records: list[tuple[str, list[float], list[float]]] = []
+    for (label, variant), embedding in zip(variants, encoded, strict=False):
+        normalized = _normalize_embedding(embedding).astype(np.float32).tolist()
+        records.append((label, normalized, hsv_histogram(variant)))
+    return records
 
 
 def hsv_histogram(image: Image.Image) -> list[float]:

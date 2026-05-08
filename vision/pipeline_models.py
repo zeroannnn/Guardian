@@ -31,6 +31,7 @@ class ScannedUmbrella:
     best_match_id: str | None = None
     best_match_score: float = 0.0
     secondary_score: float = 0.0
+    best_variant_label: str | None = None
     all_matches: list[tuple[str, float]] = field(default_factory=list)
 
 
