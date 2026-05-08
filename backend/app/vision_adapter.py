@@ -38,18 +38,52 @@ class VisionNoDetection(VisionServiceError):
 
 
 def _resolve_image_path(public_url: str) -> str:
-    """Translate a backend public URL into something vision/service can read.
+    """Translate a backend public URL into a local filesystem path readable by vision/service.
 
-    Vision service's request schema (vision/api_models.py) uses ``image_path``
-    which the service treats as a filesystem path. For LocalStorage uploads we
-    map ``/uploads/<rel>`` back to the absolute path. For S3/CloudFront URLs we
-    pass them through and let the vision service fetch (the service should
-    grow that capability — for now S3 will fail loudly until Phase 4 adds the
-    download step in the Lambda layer).
+    Vision service's ``image_path`` is a filesystem path. Three cases:
+
+    1. LocalStorage public URLs (``/uploads/...``) → map to the absolute path
+       under ``settings.upload_dir``. No download needed.
+    2. S3/CloudFront URLs we control → download via boto3 to ``/tmp`` and
+       return the /tmp path. Single-VM deploy: backend + vision share /tmp.
+       Multi-tier deploy: this still works because backend Lambda has /tmp
+       (512 MB) and the vision EC2 reads via the same backend mediation.
+    3. Unrecognised URLs → return as-is (legacy behaviour, vision will 404
+       which surfaces a clear error).
     """
+    import os
+    from urllib.parse import urlparse
+
     local = storage.get_local_path(public_url)
     if local is not None:
         return str(local)
+
+    parsed = urlparse(public_url)
+    bucket = settings.s3_bucket_name
+    cloudfront_domain = settings.cloudfront_domain or ""
+    is_our_s3 = (
+        f"{bucket}.s3" in (parsed.netloc or "")
+        or (cloudfront_domain and parsed.netloc == cloudfront_domain)
+    )
+    if is_our_s3 and parsed.path:
+        key = parsed.path.lstrip("/")
+        suffix = os.path.splitext(key)[1] or ".jpg"
+        cache_dir = "/tmp/guardianrack-vision"
+        os.makedirs(cache_dir, exist_ok=True)
+        # Use the S3 key as the cache filename so repeat fetches are free.
+        local_path = os.path.join(cache_dir, key.replace("/", "_"))
+        if not os.path.exists(local_path) or os.path.getsize(local_path) == 0:
+            try:
+                import boto3
+
+                s3 = boto3.client("s3", region_name=settings.aws_region)
+                s3.download_file(bucket, key, local_path)
+                logger.info("downloaded s3://%s/%s -> %s (%d bytes)", bucket, key, local_path, os.path.getsize(local_path))
+            except Exception as exc:
+                logger.exception("failed to download s3://%s/%s: %s", bucket, key, exc)
+                # fall through to original URL; vision will return a clear 404
+                return public_url
+        return local_path
     return public_url
 
 
