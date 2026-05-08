@@ -1,7 +1,6 @@
 import { ChangeEvent, useRef, useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { api, ApiError, assetUrl } from '../api';
-import StatusBadge from '../components/StatusBadge';
 
 type Step = 'identity' | 'photo' | 'register' | 'done';
 
@@ -20,11 +19,6 @@ export default function CheckInPage() {
   const [error, setError] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // lookup (view umbrella) states
-  const [lookupEmail, setLookupEmail] = useState('');
-  const [lookupResults, setLookupResults] = useState<any[]>([]);
-  const [lookupBusy, setLookupBusy] = useState(false);
-  const [lookupError, setLookupError] = useState<string>('');
 
   // Load saved identity from localStorage on mount
   useEffect(() => {
@@ -194,39 +188,6 @@ export default function CheckInPage() {
     }
   }
 
-  async function viewUmbrellasByEmail(): Promise<void> {
-    const email = lookupEmail.trim();
-    setLookupError('');
-    setLookupResults([]);
-    if (!email) {
-      setLookupError('Please enter an email address to search.');
-      return;
-    }
-    setLookupBusy(true);
-    try {
-      // Prefer an api helper if present; otherwise fall back to a simple fetch.
-      let results: any[] = [];
-      if (typeof (api as any).lookupUmbrellasByEmail === 'function') {
-        results = await (api as any).lookupUmbrellasByEmail(email);
-      } else {
-        const res = await fetch(`/api/umbrellas?email=${encodeURIComponent(email)}`);
-        if (!res.ok) {
-          const body = await res.json().catch(() => null);
-          throw new Error(body?.message ?? `Lookup failed (${res.status})`);
-        }
-        results = await res.json();
-      }
-
-      if (!Array.isArray(results)) results = results ? [results] : [];
-      setLookupResults(results);
-      if (!results.length) setLookupError('No umbrellas found for that email.');
-    } catch (err) {
-      const apiErr = err instanceof ApiError ? err : null;
-      setLookupError(apiErr?.message ?? (err instanceof Error ? err.message : 'Lookup failed'));
-    } finally {
-      setLookupBusy(false);
-    }
-  }
   return (
     <main className="hero-grid">
       <style>{`
@@ -254,7 +215,15 @@ export default function CheckInPage() {
         }
         /* ensure hr is a thin rule, not a block box */
         .flow-card hr { border: 0; border-top: 1px solid #eee; margin: 16px 0; }
-      `}</style>
+        .hero-grid {
+          align-items: start;
+        }
+
+        .flow-card {
+          align-self: start;
+        }
+      `
+      }</style>
 
       <section className="hero-card">
         <h1>Protect an unattended umbrella in under a minute.</h1>
@@ -334,61 +303,23 @@ export default function CheckInPage() {
           </div>
         ) : null}
 
-        {step === 'done' ? (
-          <>
-            <div style={{marginTop:8, display: 'flex', gap: 8, alignItems: 'center'}}>
-              <button className="secondary-button" type="button" onClick={protectAnother}>Protect another</button>
-              {umbrellaId ? (
-                <Link className="primary-link" to={`/umbrella/${umbrellaId}`}>View umbrella</Link>
-              ) : null}
-            </div>
-          </>
-        ) : null}
-
         {message ? <div className="info-box">{message}</div> : null}
 
         {umbrellaId ? (
           <div className="success-panel">
             <p className="mono">umbrella_id: {umbrellaId}</p>
-            <Link className="primary-link" to={`/umbrella/${umbrellaId}`}>Open umbrella status</Link>
+
+            <Link className="primary-link" to={`/umbrella/${umbrellaId}`}>
+              Open umbrella status
+            </Link>
+
+            <div style={{ marginTop: 12 }}>
+              <button className="secondary-button" type="button" onClick={protectAnother}>
+                Protect another
+              </button>
+            </div>
           </div>
         ) : null}
-
-        {/* View my protected umbrella (同一 card，置於 check-in 下方，功能獨立) */}
-        <hr style={{margin:'16px 0', borderColor:'#eee'}} />
-        <h3 style={{marginTop:0}}>View my protected umbrella</h3>
-        <div style={{marginBottom:12}}>
-          <div className="inline-form" style={{display:'flex', gap:8, alignItems:'center'}}>
-            <input
-              type="email"
-              placeholder="Enter email to view registered umbrellas"
-              value={lookupEmail}
-              onChange={(e) => setLookupEmail(e.target.value)}
-              disabled={lookupBusy}
-              style={{flex:1}}
-              aria-label="Email to lookup umbrellas"
-            />
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() => viewUmbrellasByEmail()}
-              disabled={lookupBusy || !lookupEmail.trim()}
-            >
-              {lookupBusy ? 'Searching…' : 'View umbrella'}
-            </button>
-          </div>
-          {lookupError ? <div className="muted" style={{color:'#b71c1c', marginTop:8}}>{lookupError}</div> : null}
-          {lookupResults.length ? (
-            <ul style={{marginTop:8}}>
-              {lookupResults.map((u) => (
-                <li key={u.id || (u.umbrella_id ?? Math.random())}>
-                  <Link to={`/umbrella/${u.id ?? u.umbrella_id}`}>umbrella: {u.id ?? u.umbrella_id}</Link>
-                  {u.status ? <span className="muted" style={{marginLeft:8}}>({u.status})</span> : null}
-                </li>
-              ))}
-            </ul>
-          ) : null}
-        </div>
       </section>
     </main>
   );
