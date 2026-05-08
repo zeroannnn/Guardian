@@ -10,10 +10,13 @@ Usage:
   ./capture_and_sync.sh [--env PATH] [--target-user USER] [--target-host HOST] [--target-dir DIR]
                         [--ssh-key PATH] [--ssh-port PORT] [--capture-dir DIR]
                         [--width PX] [--height PX] [--prefix NAME]
+                        [--mock-image PATH] [--skip-sync]
+                        [--backend URL] [--camera-id ID] [--zone ID]
 
 What it does:
   1. Capture one JPEG on the Raspberry Pi with rpicam-still
   2. Sync that image back to your local machine with rsync over SSH
+  3. Optional: POST that synced/local image to GuardianRack backend for local demo
 
 Recommended team workflow:
   1. Copy capture_and_sync.example.env to capture_and_sync.env on the Pi
@@ -66,6 +69,13 @@ SSH_PORT="${SYNC_SSH_PORT:-22}"
 WIDTH="${CAPTURE_WIDTH:-1296}"
 HEIGHT="${CAPTURE_HEIGHT:-972}"
 IMAGE_PREFIX="${CAPTURE_PREFIX:-capture}"
+MOCK_IMAGE="${MOCK_IMAGE_PATH:-}"
+SKIP_SYNC="${SKIP_SYNC:-0}"
+BACKEND_URL="${BACKEND_URL:-}"
+CAMERA_ID="${CAMERA_ID:-ground_guardian}"
+ZONE="${ZONE:-B}"
+EVENT_TYPE="${EVENT_TYPE:-object_added}"
+UMBRELLA_ID="${UMBRELLA_ID:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -105,6 +115,30 @@ while [[ $# -gt 0 ]]; do
       IMAGE_PREFIX="$2"
       shift 2
       ;;
+    --mock-image)
+      MOCK_IMAGE="$2"
+      shift 2
+      ;;
+    --skip-sync)
+      SKIP_SYNC=1
+      shift
+      ;;
+    --backend)
+      BACKEND_URL="$2"
+      shift 2
+      ;;
+    --camera-id)
+      CAMERA_ID="$2"
+      shift 2
+      ;;
+    --zone)
+      ZONE="$2"
+      shift 2
+      ;;
+    --umbrella-id)
+      UMBRELLA_ID="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -117,7 +151,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$TARGET_USER" || -z "$TARGET_HOST" || -z "$TARGET_DIR" ]]; then
+if [[ "$SKIP_SYNC" != "1" && ( -z "$TARGET_USER" || -z "$TARGET_HOST" || -z "$TARGET_DIR" ) ]]; then
   echo "Missing sync target settings." >&2
   echo "Set SYNC_TARGET_USER, SYNC_TARGET_HOST, and SYNC_TARGET_DIR in capture_and_sync.env or pass them as flags." >&2
   exit 1
@@ -135,11 +169,48 @@ fi
 RSYNC_RSH=$(printf '%q ' "${SSH_CMD[@]}")
 
 echo "[1/3] Capturing image: $IMAGE_PATH"
-rpicam-still -n --width "$WIDTH" --height "$HEIGHT" -o "$IMAGE_PATH"
+if [[ -n "$MOCK_IMAGE" ]]; then
+  cp "$MOCK_IMAGE" "$IMAGE_PATH"
+else
+  rpicam-still -n --width "$WIDTH" --height "$HEIGHT" -o "$IMAGE_PATH"
+fi
 
-echo "[2/3] Syncing image to local machine..."
-rsync -av -e "$RSYNC_RSH" "$IMAGE_PATH" "${TARGET_USER}@${TARGET_HOST}:${TARGET_DIR}/"
+SYNCED_PATH="$IMAGE_PATH"
+if [[ "$SKIP_SYNC" != "1" ]]; then
+  echo "[2/4] Syncing image to local machine..."
+  if [[ "$TARGET_HOST" == "localhost" || "$TARGET_HOST" == "127.0.0.1" ]]; then
+    mkdir -p "$TARGET_DIR"
+    cp "$IMAGE_PATH" "$TARGET_DIR/"
+  else
+    rsync -av -e "$RSYNC_RSH" "$IMAGE_PATH" "${TARGET_USER}@${TARGET_HOST}:${TARGET_DIR}/"
+  fi
+  SYNCED_PATH="${TARGET_DIR}/$(basename "$IMAGE_PATH")"
+else
+  echo "[2/4] Skipping sync."
+fi
 
-echo "[3/3] Done."
+if [[ -n "$BACKEND_URL" ]]; then
+  echo "[3/4] Posting image to backend..."
+  EVENT_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  CURL_ARGS=(
+    -sS -X POST "${BACKEND_URL%/}/api/pi/events"
+    -F "event_id=$EVENT_ID"
+    -F "node_id=$CAMERA_ID"
+    -F "event_type=$EVENT_TYPE"
+    -F "zone=$ZONE"
+    -F "image=@$SYNCED_PATH"
+  )
+  if [[ -n "$UMBRELLA_ID" ]]; then
+    CURL_ARGS+=( -F "umbrella_id=$UMBRELLA_ID" )
+  fi
+  curl "${CURL_ARGS[@]}"
+  echo
+else
+  echo "[3/4] No backend configured; skipping POST."
+fi
+
+echo "[4/4] Done."
 echo "Saved on Pi:    $IMAGE_PATH"
-echo "Synced to host: ${TARGET_USER}@${TARGET_HOST}:${TARGET_DIR}/$(basename "$IMAGE_PATH")"
+if [[ "$SKIP_SYNC" != "1" ]]; then
+  echo "Synced to host: ${TARGET_HOST}:${TARGET_DIR}/$(basename "$IMAGE_PATH")"
+fi

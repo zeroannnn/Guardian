@@ -1,0 +1,5 @@
+.recover_single_vm.sh
+.nginx.conf
+.s3_cors.json
+# Pi client device certs + private key — never commit
+iot_pi/certs/

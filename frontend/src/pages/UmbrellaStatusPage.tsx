@@ -4,6 +4,7 @@ import { api, type Umbrella } from '../api';
 import EventTimeline from '../components/EventTimeline';
 import ImagePreview from '../components/ImagePreview';
 import StatusBadge from '../components/StatusBadge';
+import { statusDescription, statusLabel } from '../components/statusMeta';
 
 function readOwnerSession(umbrellaId: string): string | null {
   try {
@@ -71,6 +72,11 @@ export default function UmbrellaStatusPage() {
   const similarity = typeof umbrella.metadata?.similarity === 'number'
     ? (umbrella.metadata.similarity as number)
     : null;
+  const systemStatus = statusLabel(umbrella.status);
+  const ownerAnnotatedUrl = umbrella.metadata?.owner_annotated_url as string | undefined;
+  const sceneAnnotatedUrl = umbrella.metadata?.scene_annotated_url as string | undefined;
+  const ownerCompareSrc = ownerAnnotatedUrl ?? umbrella.owner_photo_url;
+  const sceneCompareSrc = sceneAnnotatedUrl ?? umbrella.scene_crop_url;
 
   return (
     <main className="page">
@@ -82,10 +88,7 @@ export default function UmbrellaStatusPage() {
           </div>
           <div className="badge-stack">
             <StatusBadge status={umbrella.status} tone={isAlarmed ? 'danger' : 'neutral'} />
-            <StatusBadge
-              status={isVerified ? 'Verified by CLIP match' : 'Enhanced: phone + Pi multi-modal'}
-              tone="enhanced"
-            />
+            {isVerified ? <StatusBadge status="Verified by vision match" tone="enhanced" /> : null}
           </div>
         </div>
 
@@ -105,22 +108,30 @@ export default function UmbrellaStatusPage() {
 
         {message ? <div className="info-box">{message}</div> : null}
 
+        <div className="info-box">
+          <strong>System status: {systemStatus}</strong>
+          <p>{statusDescription(umbrella.status)}</p>
+        </div>
+
         <div className="detail-grid">
+          <div><strong>Status code</strong><p>{umbrella.status}</p></div>
           <div><strong>Evidence sources</strong><p>{umbrella.evidence_sources.join(', ') || 'waiting for Pi camera'}</p></div>
           <div><strong>Zone</strong><p>{umbrella.zone ?? 'pending'}</p></div>
           <div><strong>Check-in time</strong><p>{new Date(umbrella.checkin_time).toLocaleString()}</p></div>
           <div><strong>Removed time</strong><p>{umbrella.removed_time ? new Date(umbrella.removed_time).toLocaleString() : 'n/a'}</p></div>
           {similarity !== null ? (
             <div>
-              <strong>CLIP similarity</strong>
+              <strong>Vision similarity</strong>
               <p>{similarity.toFixed(3)} {isVerified ? '(verified)' : '(below threshold)'}</p>
             </div>
           ) : null}
         </div>
 
         <div className="image-grid">
-          <ImagePreview src={umbrella.owner_photo_url} label="Owner phone photo" />
-          <ImagePreview src={umbrella.scene_crop_url} label="Pi scene crop" />
+          <ImagePreview src={ownerCompareSrc} label="Owner photo used for similarity" />
+          <ImagePreview src={sceneCompareSrc} label="Pi scene used for similarity" />
+          <ImagePreview src={umbrella.owner_photo_url} label="Original owner photo" />
+          <ImagePreview src={umbrella.scene_crop_url} label="Original Pi scene" />
         </div>
 
         {isOwner ? (

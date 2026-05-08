@@ -57,6 +57,7 @@ infra/lambda/*.zip
 
 ## dev SQLite db
 guardian_dev.db
+guardianrack_local.db
 *.sqlite
 *.sqlite3
 

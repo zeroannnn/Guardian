@@ -82,7 +82,9 @@ Then run uvicorn with `--host 0.0.0.0` so the phone can reach it:
 ```powershell
 $env:USE_AWS = "false"
 $env:VISION_SERVICE_URL = "http://127.0.0.1:8001"
-# VISION_MATCH_THRESHOLD defaults to 0.55 since Plan A; only set to override.
+# Threshold defaults are now per-backend in vision/configs.yaml — DINO 0.60,
+# CLIP 0.55. Backend's VISION_MATCH_THRESHOLD env is unset by default and the
+# vision service picks the right one. Only set this env to force-override.
 .venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --log-level info
 ```
 
@@ -112,7 +114,9 @@ Open `http://<LAN_IP>:5173/checkin` on your phone.
 2. Snap a close-up of any umbrella photo on your phone (or pick a file).
    The bigger and clearer the umbrella, the higher the similarity score.
 3. Tap **Register umbrella**. Backend will:
-   - call vision/service `/vision/register` -> get CLIP embedding
+   - call vision/service `/vision/register` -> get DINOv2 embedding (768-d)
+     + 1024-d HSV histogram (CLIP 512-d available too via `embedding.backend=clip`
+     in `vision/configs.yaml`)
    - publish a `capture` MQTT command (mock-logged in `USE_AWS=false`)
 4. You get redirected to `/umbrella/:id`. Note the `umbrella_id`.
 
@@ -130,12 +134,14 @@ In a 4th terminal, simulate the Pi seeing your umbrella appear:
 ```
 
 For best storytelling, **use a similar umbrella image to what you photographed**.
-The CLIP zero-shot baseline gives roughly 0.7-0.95 between two umbrella photos
-(same image -> 1.0). Threshold default is `VISION_MATCH_THRESHOLD=0.55` (Plan A);
-CLIP cosine in `[0.45, 0.70]` triggers fused score `0.7×CLIP + 0.3×HSV`, so most
-phone-vs-Pi pairs land as `is_match=true`. To deliberately fail the match, send
-an unrelated image (no umbrella) — three-stage YOLO escalation will still report
-`vision_num_detected=0` and `similarity=0.0`.
+With the default DINOv2 backend (post-PR #5), same-instance pairs land
+~0.78 cosine and different-instance pairs land ~0.00 — a 3.6× wider gap than
+CLIP. Threshold default is `0.60` for DINO (set in `vision/configs.yaml`);
+the ambiguity band `[0.45, 0.70]` triggers fused score `0.7×embedding + 0.3×HSV`
+to break ties on close calls. To deliberately fail the match, send an unrelated
+image (no umbrella) — three-stage YOLO escalation will still report
+`vision_num_detected=0` and `similarity=0.0`. Full benchmark in
+[docs/research-umbrella-cv-best-practices.md](research-umbrella-cv-best-practices.md).
 
 The phone's `/umbrella/:id` page will refresh every 4 s — watch the badge
 flip from "Enhanced" to "Verified by CLIP match", and the similarity score

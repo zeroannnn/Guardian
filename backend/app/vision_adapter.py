@@ -37,19 +37,53 @@ class VisionNoDetection(VisionServiceError):
     """
 
 
-def _resolve_image_path(public_url: str) -> str:
-    """Translate a backend public URL into something vision/service can read.
+def resolve_image_path(public_url: str) -> str:
+    """Translate a backend public URL into a local filesystem path readable by vision/service.
 
-    Vision service's request schema (vision/api_models.py) uses ``image_path``
-    which the service treats as a filesystem path. For LocalStorage uploads we
-    map ``/uploads/<rel>`` back to the absolute path. For S3/CloudFront URLs we
-    pass them through and let the vision service fetch (the service should
-    grow that capability — for now S3 will fail loudly until Phase 4 adds the
-    download step in the Lambda layer).
+    Vision service's ``image_path`` is a filesystem path. Three cases:
+
+    1. LocalStorage public URLs (``/uploads/...``) → map to the absolute path
+       under ``settings.upload_dir``. No download needed.
+    2. S3/CloudFront URLs we control → download via boto3 to ``/tmp`` and
+       return the /tmp path. Single-VM deploy: backend + vision share /tmp.
+       Multi-tier deploy: this still works because backend Lambda has /tmp
+       (512 MB) and the vision EC2 reads via the same backend mediation.
+    3. Unrecognised URLs → return as-is (legacy behaviour, vision will 404
+       which surfaces a clear error).
     """
+    import os
+    from urllib.parse import urlparse
+
     local = storage.get_local_path(public_url)
     if local is not None:
         return str(local)
+
+    parsed = urlparse(public_url)
+    bucket = settings.s3_bucket_name
+    cloudfront_domain = settings.cloudfront_domain or ""
+    is_our_s3 = (
+        f"{bucket}.s3" in (parsed.netloc or "")
+        or (cloudfront_domain and parsed.netloc == cloudfront_domain)
+    )
+    if is_our_s3 and parsed.path:
+        key = parsed.path.lstrip("/")
+        suffix = os.path.splitext(key)[1] or ".jpg"
+        cache_dir = "/tmp/guardianrack-vision"
+        os.makedirs(cache_dir, exist_ok=True)
+        # Use the S3 key as the cache filename so repeat fetches are free.
+        local_path = os.path.join(cache_dir, key.replace("/", "_"))
+        if not os.path.exists(local_path) or os.path.getsize(local_path) == 0:
+            try:
+                import boto3
+
+                s3 = boto3.client("s3", region_name=settings.aws_region)
+                s3.download_file(bucket, key, local_path)
+                logger.info("downloaded s3://%s/%s -> %s (%d bytes)", bucket, key, local_path, os.path.getsize(local_path))
+            except Exception as exc:
+                logger.exception("failed to download s3://%s/%s: %s", bucket, key, exc)
+                # fall through to original URL; vision will return a clear 404
+                return public_url
+        return local_path
     return public_url
 
 
@@ -64,6 +98,20 @@ def _vision_detail(resp: httpx.Response) -> str:
     return resp.text or f"HTTP {resp.status_code}"
 
 
+def _auth_headers() -> dict[str, str]:
+    """X-API-Key header sent to the AWS-hosted vision service when configured.
+
+    Local dev: leave VISION_API_KEY unset — the vision service skips the check.
+    Cloud (EC2): both backend Lambda env and EC2 systemd unit set the same value.
+    """
+    import os
+
+    api_key = os.environ.get("VISION_API_KEY", "").strip()
+    if not api_key:
+        return {}
+    return {"X-API-Key": api_key}
+
+
 def register_phone_photo(owner_photo_url: str) -> dict[str, Any]:
     """POST /vision/register. Returns the body verbatim plus convenience fields.
 
@@ -74,11 +122,12 @@ def register_phone_photo(owner_photo_url: str) -> dict[str, Any]:
     Raises ``VisionNoDetection`` on 422 (user retakes photo);
     ``VisionServiceError`` on any other failure (service unreachable etc.).
     """
-    image_path = _resolve_image_path(owner_photo_url)
+    image_path = resolve_image_path(owner_photo_url)
     try:
         resp = httpx.post(
             f"{settings.vision_service_url}/vision/register",
             json={"image_path": image_path},
+            headers=_auth_headers(),
             timeout=30.0,
         )
     except httpx.HTTPError as exc:
@@ -116,7 +165,7 @@ def identify_pi_scene(
         {is_match, best_match_score, best_match_id, secondary_score,
          num_detected, matches, raw}
     """
-    image_path = _resolve_image_path(scene_crop_url)
+    image_path = resolve_image_path(scene_crop_url)
     payload: dict[str, Any] = {
         "image_path": image_path,
         "gallery": gallery,
@@ -130,6 +179,7 @@ def identify_pi_scene(
         resp = httpx.post(
             f"{settings.vision_service_url}/vision/identify",
             json=payload,
+            headers=_auth_headers(),
             timeout=30.0,
         )
         resp.raise_for_status()
@@ -161,6 +211,7 @@ def identify_pi_scene(
         "best_match_score": raw_top_score,
         "best_match_id": top.get("best_match_id"),
         "secondary_score": float(top.get("secondary_score", 0.0)),
+        "best_variant_label": top.get("best_variant_label"),
         "num_detected": body.get("num_detected", 0),
         "threshold": body.get("threshold"),
         "matches": matches,

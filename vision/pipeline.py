@@ -11,7 +11,15 @@ from vision.config import get_config, resolve_path
 from vision.detector import YoloDetector
 from vision.dino.encoder import DinoEncoder
 from vision.masking.masker import ForegroundMasker
-from vision.matching import cosine_sim, encode_with_tta, fused_match, hist_cosine, hsv_histogram, matching_threshold
+from vision.matching import (
+    cosine_sim,
+    encode_with_tta,
+    fused_match,
+    hist_cosine,
+    hsv_histogram,
+    matching_threshold,
+    variant_embeddings,
+)
 from vision.pipeline_models import Detection, RegisterResult, ScanResult, ScannedUmbrella
 from vision.tracking import SceneTracker
 
@@ -184,40 +192,72 @@ class UmbrellaPipeline:
         result = self.scan(image)
         actual_threshold = self.match_threshold(threshold)
         for umbrella in result.umbrellas:
+            search_records = variant_embeddings(self.embedder, umbrella.crop)
             matches: list[tuple[str, float]] = []
             best_id: str | None = None
             best_score = 0.0
             best_secondary = 0.0
+            best_variant_label: str | None = None
+            top_variant_label: str | None = None
+            top_variant_score = -1.0
 
             for umbrella_id, embedding in gallery.items():
-                if len(umbrella.embedding) != len(embedding):
+                if not search_records:
                     continue
-                clip_score = cosine_sim(umbrella.embedding, embedding)
-                hist_score = 0.0
+                best_gallery_score = -1.0
+                best_gallery_hist = 0.0
+                best_gallery_variant = "identity"
+                best_gallery_match = False
+                gallery_hist = None
                 if gallery_features and umbrella_id in gallery_features:
-                    hist_score = hist_cosine(
-                        umbrella.hsv_histogram,
-                        gallery_features[umbrella_id].get("hsv_histogram"),
+                    gallery_hist = gallery_features[umbrella_id].get("hsv_histogram")
+
+                for label, variant_embedding, variant_hist in search_records:
+                    if len(variant_embedding) != len(embedding):
+                        continue
+                    embedding_score = cosine_sim(variant_embedding, embedding)
+                    hist_score = hist_cosine(variant_hist, gallery_hist)
+                    score, is_match, _ = fused_match(
+                        self.embedding_backend,
+                        embedding_score,
+                        hist_score,
+                        actual_threshold,
                     )
-                score, is_match, _ = fused_match(self.embedding_backend, clip_score, hist_score, actual_threshold)
-                matches.append((umbrella_id, score))
-                if is_match and score > best_score:
+                    if score > best_gallery_score:
+                        best_gallery_score = score
+                        best_gallery_hist = hist_score
+                        best_gallery_variant = label
+                        best_gallery_match = is_match
+
+                if best_gallery_score < 0.0:
+                    continue
+                matches.append((umbrella_id, best_gallery_score))
+                if best_gallery_score > top_variant_score:
+                    top_variant_score = best_gallery_score
+                    top_variant_label = best_gallery_variant
+                if best_gallery_match and best_gallery_score > best_score:
                     best_id = umbrella_id
-                    best_score = score
-                    best_secondary = hist_score
+                    best_score = best_gallery_score
+                    best_secondary = best_gallery_hist
+                    best_variant_label = best_gallery_variant
 
             matches.sort(key=lambda item: item[1], reverse=True)
             umbrella.all_matches = matches
             umbrella.best_match_id = best_id
             umbrella.best_match_score = best_score
             umbrella.secondary_score = best_secondary
+            umbrella.best_variant_label = best_variant_label or top_variant_label
         return result
 
     def compare(self, image_a: str | Image.Image, image_b: str | Image.Image) -> float:
-        return cosine_sim(
-            self.register(image_a, strict=False).embedding,
-            self.register(image_b, strict=False).embedding,
-        )
+        anchor = self.register(image_a, strict=False)
+        candidate = self.register(image_b, strict=False)
+        best_score = cosine_sim(anchor.embedding, candidate.embedding)
+        for _, variant_embedding, _ in variant_embeddings(self.embedder, candidate.crop):
+            if len(anchor.embedding) != len(variant_embedding):
+                continue
+            best_score = max(best_score, cosine_sim(anchor.embedding, variant_embedding))
+        return best_score
 
 
 __all__ = [

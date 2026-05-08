@@ -82,6 +82,14 @@ embedding:
   backend: dino # clip | dino
 
 matching:
+  variant_search:
+    enabled: true
+    rotation_degrees: [-30, -20, -10, 10, 20, 30]
+    saturation_delta: [-0.30, -0.15, 0.15, 0.30]
+    brightness_delta: [-0.20, -0.10, 0.10, 0.20]
+    contrast_delta: [-0.20, -0.10, 0.10, 0.20]
+    translate_x_ratio: [-0.12, -0.06, 0.06, 0.12]
+    translate_y_ratio: [-0.12, -0.06, 0.06, 0.12]
   clip:
     threshold: 0.55
     ambiguity_lo: 0.45
@@ -89,11 +97,11 @@ matching:
     fuse_weight_embedding: 0.7
     fuse_weight_hist: 0.3
   dino:
-    threshold: 0.60
-    ambiguity_lo: 0.45
-    ambiguity_hi: 0.70
-    fuse_weight_embedding: 0.7
-    fuse_weight_hist: 0.3
+    threshold: 0.58
+    ambiguity_lo: 0.50
+    ambiguity_hi: 0.85
+    fuse_weight_embedding: 1.0
+    fuse_weight_hist: 0.0
 
 dino:
   inference:

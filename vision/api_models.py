@@ -77,6 +77,7 @@ class IdentifiedUmbrellaOut(BaseModel):
     best_match_id: str | None
     best_match_score: float
     secondary_score: float = 0.0
+    best_variant_label: str | None = None
     is_match: bool
     all_matches: list[MatchOut]
 
